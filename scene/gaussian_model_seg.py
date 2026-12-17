@@ -23,9 +23,13 @@ from simple_knn._C import distCUDA2
 from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
 from scene.embedding import Embedding
+from scene.hierarchical_density import HierarchicalDensity
 
 
 class GaussianModel:
+
+    density_controller = None
+    density_fixed_gate = None
 
     def setup_functions(self):
         def build_covariance_from_scaling_rotation(scaling, scaling_modifier, rotation):
@@ -1128,7 +1132,7 @@ class GaussianModel:
             self._rotation,
             self._opacity,
             self.max_radii2D,
-            self.offset_denom,
+            getattr(self, "offset_denom", None),
             self.optimizer.state_dict(),
             self.spatial_lr_scale,
             self._semantic_features, # 增加语义捕获
@@ -1138,7 +1142,38 @@ class GaussianModel:
             self._anchor_sem_feat,
             self._semantic_confidence,
             self.get_triangle_state(),
+            self.capture_density_state(),
         )
+
+    def capture_density_state(self):
+        if self.density_fixed_gate is not None:
+            return {"gate": self.density_fixed_gate}
+        if self.density_controller is None:
+            return None
+        return {
+            "controller": self.density_controller.state_dict(),
+            "active": self.density_controller.active,
+            "opacity_accum": self.opacity_accum,
+            "anchor_demon": self.anchor_demon,
+            "offset_gradient_accum": self.offset_gradient_accum,
+        }
+
+    @torch.no_grad()
+    def freeze_density(self, protected=None):
+        controller = self.density_controller
+        prune, self.density_fixed_gate = controller.freeze(self, protected)
+        keep = ~prune
+        remap = keep.long().cumsum(0) - 1
+        if prune.any():
+            self.prune_anchor(prune, clamp_scaling=False)
+            self._triangle_parent_anchor_idx = remap[self._triangle_parent_anchor_idx]
+            self.max_radii2D = self.max_radii2D[keep]
+            self.local_context_active = False
+        self.density_controller = None
+        self.optimizer.param_groups[:] = [g for g in self.optimizer.param_groups if g["name"] != "mlp_density"]
+        for parameter in controller.parameters():
+            self.optimizer.state.pop(parameter, None)
+        return remap, int(prune.sum()), int((self.density_fixed_gate == 0).sum())
 
     def _build_aligned_semantic_features(self, num_anchors: int, source_features=None):
         if source_features is not None and source_features.dim() == 2 and source_features.shape[1] > 0:
@@ -1253,8 +1288,22 @@ class GaussianModel:
         self.load_semantic_routing_state(routing_state)
         self.load_module_state(module_state)
         self.load_triangle_state(triangle_state)
+        density_state = model_args[17] if len(model_args) >= 18 else None
+        self.density_fixed_gate = density_state.get("gate") if density_state else None
+        if density_state and "controller" in density_state:
+            training_args.hierarchical_density = True
         self.training_setup(training_args)
-        self.offset_denom = offset_denom
+        if offset_denom is not None:
+            self.offset_denom = offset_denom
+        if density_state and self.density_controller is not None and "controller" in density_state:
+            self.density_controller.load_state_dict(density_state["controller"])
+            self.density_controller.active = density_state["active"]
+            self.opacity_accum = density_state["opacity_accum"]
+            self.anchor_demon = density_state["anchor_demon"]
+            self.offset_gradient_accum = density_state["offset_gradient_accum"]
+            # Triangle groups can have been added after the density group during training.
+            order = {group["name"]: index for index, group in enumerate(opt_dict["param_groups"])}
+            self.optimizer.param_groups.sort(key=lambda group: order.get(group["name"], len(order)))
         self._load_optimizer_state_compat(opt_dict)
 
     def set_appearance(self, num_cameras):
@@ -1421,6 +1470,9 @@ class GaussianModel:
                 {'params': [self._triangle_semantic_feat], 'lr': training_args.triangle_semantic_lr, "name": "triangle_semantic"},
             ])
 
+        if getattr(training_args, "hierarchical_density", False) and self.density_fixed_gate is None:
+            self.density_controller = HierarchicalDensity(self, training_args).to(self.get_anchor.device)
+            l.append({"params": self.density_controller.parameters(), "lr": training_args.density_lr, "name": "mlp_density"})
         self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
         self.anchor_scheduler_args = get_expon_lr_func(lr_init=training_args.position_lr_init*self.spatial_lr_scale,
                                                         lr_final=training_args.position_lr_final*self.spatial_lr_scale,
@@ -1521,9 +1573,19 @@ class GaussianModel:
         opacities = self._opacity.detach().cpu().numpy()
         scale = self._scaling.detach().cpu().numpy()
         rotation = self._rotation.detach().cpu().numpy()
-        dtype_full = [(attribute, 'f4') for attribute in self.construct_list_of_attributes()]
+        names = self.construct_list_of_attributes()
+        gate = self.density_fixed_gate
+        if gate is None and self.density_controller is not None and self.density_controller.active:
+            anchor_scores, offset_scores = self.density_controller.all_gates(self)
+            gate = anchor_scores * offset_scores
+        if gate is not None:
+            names.extend(f"density_gate_{i}" for i in range(self.n_offsets))
+        dtype_full = [(attribute, 'f4') for attribute in names]
         elements = np.empty(anchor.shape[0], dtype=dtype_full)
-        attributes = np.concatenate((anchor, normals, offset, anchor_feat, opacities, scale, rotation), axis=1)
+        columns = [anchor, normals, offset, anchor_feat, opacities, scale, rotation]
+        if gate is not None:
+            columns.append(gate.detach().cpu().numpy())
+        attributes = np.concatenate(columns, axis=1)
         elements[:] = list(map(tuple, attributes))
         el = PlyElement.describe(elements, 'vertex')
         PlyData([el]).write(path)
@@ -1555,6 +1617,11 @@ class GaussianModel:
         self._anchor_sem_feat = nn.Parameter(torch.zeros((anchor.shape[0], self.feat_dim), dtype=torch.float, device="cuda").requires_grad_(True))
         self._offset = nn.Parameter(torch.tensor(offsets, dtype=torch.float, device="cuda").transpose(1, 2).contiguous().requires_grad_(True))
         self._anchor = nn.Parameter(torch.tensor(anchor, dtype=torch.float, device="cuda").requires_grad_(True))
+        gate_names = [f"density_gate_{i}" for i in range(self.n_offsets)]
+        self.density_fixed_gate = None
+        if all(name in plydata.elements[0].data.dtype.names for name in gate_names):
+            gate = np.stack([plydata.elements[0][name] for name in gate_names], axis=1)
+            self.density_fixed_gate = self._anchor.new_tensor(gate)
         self._opacity = nn.Parameter(torch.tensor(opacities, dtype=torch.float, device="cuda").requires_grad_(True))
         self._scaling = nn.Parameter(torch.tensor(scales, dtype=torch.float, device="cuda").requires_grad_(True))
         self._rotation = nn.Parameter(torch.tensor(rots, dtype=torch.float, device="cuda").requires_grad_(True))
@@ -1578,7 +1645,7 @@ class GaussianModel:
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
-            if 'mlp' in group['name'] or 'conv' in group['name'] or 'feat_base' in group['name'] or 'embedding' in group['name'] or group["name"] == "semantic_adapter":
+            if 'mlp' in group['name'] or 'conv' in group['name'] or 'feat_base' in group['name'] or 'embedding' in group['name'] or group["name"] == "semantic_adapter" or group["name"].startswith("triangle_"):
                 continue
             assert len(group["params"]) == 1
             extension_tensor = tensors_dict[group["name"]]
@@ -1643,9 +1710,11 @@ class GaussianModel:
         self.offset_gradient_accum[combined_mask] += grad_norm
         self.offset_denom[combined_mask] += 1
 
-    def _prune_anchor_optimizer(self, mask):
+    def _prune_anchor_optimizer(self, mask, clamp_scaling=True):
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
+            if group["name"].startswith("triangle_"):
+                continue
             if 'mlp' in group['name'] or 'conv' in group['name'] or 'feat_base' in group['name'] or 'embedding' in group['name'] or group["name"] == "semantic_adapter":
                 continue
             stored_state = self.optimizer.state.get(group['params'][0], None)
@@ -1655,12 +1724,12 @@ class GaussianModel:
                 del self.optimizer.state[group['params'][0]]
                 group["params"][0] = nn.Parameter((group["params"][0][mask].requires_grad_(True)))
                 self.optimizer.state[group['params'][0]] = stored_state
-                if group['name'] == "scaling":
+                if clamp_scaling and group['name'] == "scaling":
                     group["params"][0].data[:,3:] = torch.clamp(group["params"][0].data[:,3:], max=0.05)
                 optimizable_tensors[group["name"]] = group["params"][0]
             else:
                 group["params"][0] = nn.Parameter(group["params"][0][mask].requires_grad_(True))
-                if group['name'] == "scaling":
+                if clamp_scaling and group['name'] == "scaling":
                     group["params"][0].data[:,3:] = torch.clamp(group["params"][0].data[:,3:], max=0.05)
                 optimizable_tensors[group["name"]] = group["params"][0]
         
@@ -1678,9 +1747,9 @@ class GaussianModel:
 
         return optimizable_tensors
 
-    def prune_anchor(self, mask):
+    def prune_anchor(self, mask, clamp_scaling=True):
         valid_points_mask = ~mask
-        optimizable_tensors = self._prune_anchor_optimizer(valid_points_mask)
+        optimizable_tensors = self._prune_anchor_optimizer(valid_points_mask, clamp_scaling)
         self._anchor = optimizable_tensors["anchor"]
         self._offset = optimizable_tensors["offset"]
         self._anchor_feat = optimizable_tensors["anchor_feat"]
@@ -1797,7 +1866,18 @@ class GaussianModel:
         grads_norm = torch.norm(grads, dim=-1)
         offset_mask = (self.offset_denom > check_interval*success_threshold*0.5).squeeze(dim=1)
 
+        density = self.density_controller
+        old_count = self.get_anchor.shape[0]
+        if density is not None and density.active:
+            residual = density.anchor_stats[:, 2].clamp(0, 1)
+            structure = density.anchor_stats[:, 4]
+            weight = 1 + density.options.density_residual_weight * residual + density.options.density_structure_weight * structure
+            grads_norm = grads_norm * weight.repeat_interleave(self.n_offsets)
         self.anchor_growing(grads_norm, grad_threshold, offset_mask)
+        if density is not None:
+            growth = self.get_anchor.shape[0] - old_count
+            if growth:
+                density.extend(growth)
         
         self.offset_denom[offset_mask] = 0
         padding = torch.zeros([self.get_anchor.shape[0]*self.n_offsets - self.offset_denom.shape[0], 1], dtype=torch.int32, device='cuda')
@@ -1806,6 +1886,8 @@ class GaussianModel:
         self.offset_gradient_accum = torch.cat([self.offset_gradient_accum, torch.zeros_like(padding)], dim=0)
         
         prune_mask = torch.logical_and((self.opacity_accum < min_opacity*self.anchor_demon).squeeze(dim=1), (self.anchor_demon > check_interval*success_threshold).squeeze(dim=1))
+        if density is not None:
+            prune_mask.zero_()
         
         self.offset_denom = self.offset_denom.view([-1, self.n_offsets])[~prune_mask].view([-1, 1])
         self.offset_gradient_accum = self.offset_gradient_accum.view([-1, self.n_offsets])[~prune_mask].view([-1, 1])

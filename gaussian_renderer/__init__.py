@@ -15,7 +15,7 @@ import math
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 from scene.gaussian_model import GaussianModel
 
-def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False):
+def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False, density_probe=None):
     ## view frustum filtering for acceleration    
     if visible_mask is None:
         visible_mask = torch.ones(pc.get_anchor.shape[0], dtype=torch.bool, device = pc.get_anchor.device)
@@ -63,9 +63,26 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     neural_opacity = neural_opacity.reshape([-1, 1])
     mask = (neural_opacity>0.0)
     mask = mask.view(-1)
+    density = getattr(pc, "density_controller", None)
+    fixed_gate = getattr(pc, "density_fixed_gate", None)
+    gate = None
+    if fixed_gate is not None:
+        gate = fixed_gate[visible_mask].reshape(-1, 1)
+        mask = mask & (gate[:, 0] > 0)
+    elif density is not None and density.active:
+        anchor_score, offset_scores = density.gates(pc, visible_mask.nonzero(as_tuple=True)[0])
+        gate = (anchor_score * offset_scores).reshape(-1, 1)
+        if density_probe is not None:
+            density_probe["scores"] = (anchor_score.detach(), offset_scores.detach())
+            density_probe["sparsity"] = (
+                density.options.density_anchor_cost * anchor_score.sum()
+                + density.options.density_offset_cost * (anchor_score * offset_scores).sum() / pc.n_offsets
+            ) / max(anchor_score.shape[0], 1)
 
     # select opacity 
     opacity = neural_opacity[mask]
+    if gate is not None:
+        opacity = opacity * gate[mask]
 
     # get offset's color
     semantic_cluster_ids = pc.get_visible_semantic_cluster_ids(visible_mask)
@@ -80,6 +97,13 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
         else:
             color_input = cat_local_view_wodist
     color = pc.predict_color(color_input, semantic_cluster_ids, visible_mask=visible_mask)
+    if density_probe is not None and density_probe.get("ablate") and semantic_cluster_ids is not None:
+        if pc.has_semantic_color_experts() and pc.semantic_expert_blend > 0 and mask.any():
+            routed = (semantic_cluster_ids >= 0) & (semantic_cluster_ids < len(pc.mlp_color_experts))
+            with torch.no_grad():
+                base = pc.apply_local_context_color(pc.mlp_color_fallback(color_input), visible_mask)
+                density_probe["base_color"] = base.reshape(-1, 3)[mask]
+                density_probe["routed"] = routed.repeat_interleave(pc.n_offsets)[mask]
     color = color.reshape([anchor.shape[0]*pc.n_offsets, 3])# [mask]
 
     # get offset's cov
@@ -112,7 +136,7 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     else:
         return xyz, color, opacity, scaling, rot
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None):
     """
     Render the scene. 
     
@@ -121,13 +145,13 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     is_training = pc.get_color_mlp.training
         
     if is_training:
-        xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training)
+        xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, density_probe=density_probe)
     else:
         xyz, color, opacity, scaling, rot = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training)
     
 
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
-    screenspace_points = torch.zeros_like(xyz, dtype=pc.get_anchor.dtype, requires_grad=True, device="cuda") + 0
+    screenspace_points = torch.zeros_like(xyz, dtype=pc.get_anchor.dtype, requires_grad=True) + 0
     if retain_grad:
         try:
             screenspace_points.retain_grad()
@@ -169,6 +193,29 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     
     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
     if is_training:
+        if density_probe is not None:
+            with torch.no_grad():
+                homogeneous = torch.cat((xyz, torch.ones_like(xyz[:, :1])), dim=1)
+                clip = homogeneous @ viewpoint_camera.full_proj_transform
+                ndc = clip[:, :2] / (clip[:, 3:4] + 1e-7)
+                height, width = rendered_image.shape[-2:]
+                pixels = ((ndc + 1) * xyz.new_tensor([width, height]) - 1) / 2
+                density_probe["pixels"] = pixels
+                if "routed" in density_probe:
+                    candidates = (density_probe["routed"] & (radii > 0)).nonzero(as_tuple=True)[0]
+                    if candidates.numel():
+                        # Replace expert colors only within one randomly sampled screen tile.
+                        seed = candidates[torch.randint(candidates.numel(), (1,), device=xyz.device)]
+                        tiles = torch.floor(pixels / max(16, min(height, width) // 8))
+                        ablated = density_probe["routed"] & (tiles == tiles[seed]).all(dim=1)
+                        colors = torch.where(ablated[:, None], density_probe["base_color"], color)
+                        density_probe["counterfactual"], _ = rasterizer(
+                            means3D=xyz, means2D=screenspace_points, shs=None,
+                            colors_precomp=colors, opacities=opacity, scales=scaling,
+                            rotations=rot, cov3D_precomp=None,
+                        )
+                        density_probe["ablated"] = ablated
+                    del density_probe["base_color"], density_probe["routed"]
         return {"render": rendered_image,
                 "viewspace_points": screenspace_points,
                 "visibility_filter" : radii > 0,

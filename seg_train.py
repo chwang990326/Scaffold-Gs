@@ -39,6 +39,7 @@ from gaussian_renderer import prefilter_voxel, render, network_gui
 import sys
 from scene import Scene
 from scene.gaussian_model_seg import GaussianModel
+from scene.hierarchical_density import observe_view
 from utils.general_utils import safe_state
 import uuid
 from tqdm import tqdm
@@ -854,7 +855,7 @@ def render_boundary_triangles(viewpoint_camera, gaussians, visible_mask, opt):
     }
 
 
-def hybrid_render(viewpoint_camera, gaussians, pipe, bg_color, opt, scaling_modifier=1.0, visible_mask=None, retain_grad=False):
+def hybrid_render(viewpoint_camera, gaussians, pipe, bg_color, opt, scaling_modifier=1.0, visible_mask=None, retain_grad=False, density_probe=None):
     base_pkg = render(
         viewpoint_camera,
         gaussians,
@@ -863,6 +864,7 @@ def hybrid_render(viewpoint_camera, gaussians, pipe, bg_color, opt, scaling_modi
         scaling_modifier=scaling_modifier,
         visible_mask=visible_mask,
         retain_grad=retain_grad,
+        density_probe=density_probe,
     )
     if not is_triangle_branch_enabled(opt):
         return base_pkg
@@ -1424,6 +1426,9 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
 
     viewpoint_stack = None
     training_cameras, transductive_test_view_names = build_transductive_training_cameras(scene, opt, dataset, logger)
+    density_camera_ids = {camera.image_name: index for index, camera in enumerate(training_cameras)}
+    density_end = min(opt.update_until, opt.iterations)
+    density_start = max(opt.start_stat + 1, 1)
     if len(training_cameras) == 0:
         raise RuntimeError("No training cameras available.")
     ema_loss_for_log = 0.0
@@ -1437,6 +1442,25 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
     for iteration in range(first_iter, opt.iterations + 1):
         bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
+
+        density = gaussians.density_controller
+        if density is not None and iteration >= density_end:
+            parents = gaussians._triangle_parent_anchor_idx
+            candidates = boundary_candidates.get("parent_anchor_indices") if boundary_candidates is not None else None
+            if candidates is not None:
+                candidates = candidates.to(device=parents.device, dtype=torch.long)
+                valid = (candidates >= 0) & (candidates < gaussians.get_anchor.shape[0])
+                parents = torch.cat((parents, candidates[valid]))
+            remap, removed_anchors, removed_offsets = gaussians.freeze_density(parents)
+            if candidates is not None:
+                boundary_candidates["parent_anchor_indices"] = torch.where(valid, remap[candidates.clamp(0, len(remap) - 1)], -1)
+            logger.info(f"[DENSITY] Iter {iteration} removed {removed_anchors} anchors and disabled {removed_offsets} offsets.")
+            density = None
+        if density is not None and iteration >= density_start:
+            refresh_interval = 5 * max(1, opt.update_interval)
+            if not density.active or (iteration - density_start) % refresh_interval == 0:
+                density.refresh_neighbors(gaussians)
+            density.active = True
 
         gaussians.maybe_activate_local_context(iteration, opt, logger)
 
@@ -1488,8 +1512,14 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
             pipe.debug = True
 
         voxel_visible_mask = prefilter_voxel(viewpoint_cam, gaussians, pipe, background)
-        retain_grad = (iteration < opt.update_until and iteration >= 0)
-        render_pkg = render_fn(viewpoint_cam, gaussians, pipe, background, visible_mask=voxel_visible_mask, retain_grad=retain_grad)
+        collect_density = density is not None and density.active and current_train_stage != "triangle_only"
+        density_probe = None
+        if collect_density:
+            interval = opt.density_probe_interval
+            density_probe = {"ablate": interval > 0 and (iteration - density_start) % interval == 0}
+        retain_grad = iteration < opt.update_until and gaussians.density_fixed_gate is None
+        render_pkg = render_fn(viewpoint_cam, gaussians, pipe, background, visible_mask=voxel_visible_mask,
+                               retain_grad=retain_grad, density_probe=density_probe)
 
         image = render_pkg["render"]
         viewspace_point_tensor = render_pkg["viewspace_points"]
@@ -1502,8 +1532,12 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         gt_image = viewpoint_cam.original_image.cuda()
         Ll1 = l1_loss(image, gt_image)
         ssim_loss = (1.0 - ssim(image, gt_image))
-        scaling_reg = scaling.prod(dim=1).mean()
+        scaling_reg = scaling.prod(dim=1).mean() if scaling.numel() else scaling.sum()
         loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * ssim_loss + 0.001 * scaling_reg
+        if collect_density:
+            ramp_steps = max(1, (density_end - density_start) // 3)
+            ramp = min(1.0, (iteration - density_start + 1) / ramp_steps)
+            loss = loss + opt.density_sparse_weight * ramp * density_probe["sparsity"]
 
         semantic_loss = None
         semantic_weight = 0.0
@@ -1681,7 +1715,13 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 logger.info("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
 
-            if iteration < opt.update_until and iteration > opt.start_stat:
+            if collect_density:
+                observe_view(
+                    density, density_probe, density_camera_ids[viewpoint_cam.image_name],
+                    render_pkg.get("render_base", image), gt_image, opacity, offset_selection_mask,
+                    visibility_filter, radii, voxel_visible_mask,
+                )
+            if retain_grad and iteration > opt.start_stat and viewspace_point_tensor.grad is not None:
                 gaussians.training_statis(viewspace_point_tensor, opacity, visibility_filter, offset_selection_mask, voxel_visible_mask)
                 if iteration > opt.update_from and iteration % opt.update_interval == 0:
                     gaussians.adjust_anchor(check_interval=opt.update_interval, success_threshold=opt.success_threshold, grad_threshold=opt.densify_grad_threshold, min_opacity=opt.min_opacity)
