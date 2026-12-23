@@ -1153,6 +1153,7 @@ class GaussianModel:
         return {
             "controller": self.density_controller.state_dict(),
             "active": self.density_controller.active,
+            "gates_only": self.density_controller.gates_only,
             "opacity_accum": self.opacity_accum,
             "anchor_demon": self.anchor_demon,
             "offset_gradient_accum": self.offset_gradient_accum,
@@ -1292,6 +1293,7 @@ class GaussianModel:
         self.density_fixed_gate = density_state.get("gate") if density_state else None
         if density_state and "controller" in density_state:
             training_args.hierarchical_density = True
+            training_args.density_gates_only = density_state.get("gates_only", False)
         self.training_setup(training_args)
         if offset_denom is not None:
             self.offset_denom = offset_denom
@@ -1470,7 +1472,8 @@ class GaussianModel:
                 {'params': [self._triangle_semantic_feat], 'lr': training_args.triangle_semantic_lr, "name": "triangle_semantic"},
             ])
 
-        if getattr(training_args, "hierarchical_density", False) and self.density_fixed_gate is None:
+        density_enabled = getattr(training_args, "hierarchical_density", False) or getattr(training_args, "density_gates_only", False)
+        if density_enabled and self.density_fixed_gate is None:
             self.density_controller = HierarchicalDensity(self, training_args).to(self.get_anchor.device)
             l.append({"params": self.density_controller.parameters(), "lr": training_args.density_lr, "name": "mlp_density"})
         self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
@@ -1868,7 +1871,7 @@ class GaussianModel:
 
         density = self.density_controller
         old_count = self.get_anchor.shape[0]
-        if density is not None and density.active:
+        if density is not None and density.active and not density.gates_only:
             residual = density.anchor_stats[:, 2].clamp(0, 1)
             structure = density.anchor_stats[:, 4]
             weight = 1 + density.options.density_residual_weight * residual + density.options.density_structure_weight * structure
@@ -1886,7 +1889,7 @@ class GaussianModel:
         self.offset_gradient_accum = torch.cat([self.offset_gradient_accum, torch.zeros_like(padding)], dim=0)
         
         prune_mask = torch.logical_and((self.opacity_accum < min_opacity*self.anchor_demon).squeeze(dim=1), (self.anchor_demon > check_interval*success_threshold).squeeze(dim=1))
-        if density is not None:
+        if density is not None and not density.gates_only:
             prune_mask.zero_()
         
         self.offset_denom = self.offset_denom.view([-1, self.n_offsets])[~prune_mask].view([-1, 1])
@@ -1903,6 +1906,8 @@ class GaussianModel:
 
         if prune_mask.any():
             self.prune_anchor(prune_mask)
+            if density is not None:
+                density.retain_anchors(remaining_mask)
         self.max_radii2D = torch.zeros((self.get_anchor.shape[0]), device="cuda")
 
     def save_mlp_checkpoints(self, path, mode = 'split'):

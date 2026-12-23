@@ -200,6 +200,7 @@ class OptimizationParams(ParamGroup):
         self.semantic_missing_policy = "shared_fallback"
         self.semantic_expert_blend = 0.25
         self.hierarchical_density = False
+        self.density_gates_only = False
         self.density_lr = 0.001
         self.density_sparse_weight = 0.005
         self.density_anchor_cost = 1.0

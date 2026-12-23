@@ -9,6 +9,7 @@ class HierarchicalDensity(nn.Module):
     def __init__(self, model, options):
         super().__init__()
         self.options = options
+        self.gates_only = getattr(options, "density_gates_only", False)
         self.active = False
         self.semantic_dim = model._semantic_features.shape[1] if model._semantic_features.ndim == 2 else 0
         self.semantic = nn.Sequential(nn.Linear(self.semantic_dim + 2, 16), nn.ReLU())
@@ -99,6 +100,11 @@ class HierarchicalDensity(nn.Module):
         self.offset_stats = torch.cat((self.offset_stats, self.offset_stats.new_zeros((count, *self.offset_stats.shape[1:]))))
         self.first_view = torch.cat((self.first_view, self.first_view.new_full((count,), -1)))
 
+    def retain_anchors(self, keep):
+        self.anchor_stats = self.anchor_stats[keep]
+        self.offset_stats = self.offset_stats[keep]
+        self.first_view = self.first_view[keep]
+
     @torch.no_grad()
     def all_gates(self, model):
         scores = [self.gates(model, ids) for ids in torch.arange(len(self.first_view), device=self.first_view.device).split(16384)]
@@ -121,8 +127,9 @@ class HierarchicalDensity(nn.Module):
         prune = (
             observed & (torch.maximum(anchor[:, 0], stats[:, 8]) < options.density_anchor_threshold)
             & low_offsets.all(dim=1)
-            & (stats[:, 3] < options.density_expert_protection)
         )
+        if not self.gates_only:
+            prune &= stats[:, 3] < options.density_expert_protection
         if protected is not None:
             prune[protected] = False
         # Keep a renderable scene even when all scores fall below the thresholds.

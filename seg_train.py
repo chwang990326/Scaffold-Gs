@@ -1393,6 +1393,8 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
     triangle_joint_iter = get_triangle_joint_start_iter(opt)
     current_train_stage = "main"
     if logger:
+        if gaussians.density_controller is not None and gaussians.density_controller.gates_only:
+            logger.info("[DENSITY] Gates only: original gradient growth and opacity pruning enabled; expert probes and protection disabled.")
         logger.info(
             f"[SEMANTIC] Supervision starts at iter {get_semantic_supervision_start_iter(opt)} "
             f"with confidence threshold {getattr(opt, 'semantic_confidence_threshold', 0.6):.2f}."
@@ -1516,7 +1518,7 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         density_probe = None
         if collect_density:
             interval = opt.density_probe_interval
-            density_probe = {"ablate": interval > 0 and (iteration - density_start) % interval == 0}
+            density_probe = {"ablate": not density.gates_only and interval > 0 and (iteration - density_start) % interval == 0}
         retain_grad = iteration < opt.update_until and gaussians.density_fixed_gate is None
         render_pkg = render_fn(viewpoint_cam, gaussians, pipe, background, visible_mask=voxel_visible_mask,
                                retain_grad=retain_grad, density_probe=density_probe)
