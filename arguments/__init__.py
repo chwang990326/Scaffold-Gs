@@ -10,7 +10,6 @@
 #
 
 from argparse import ArgumentParser, Namespace
-import sys
 import os
 
 class GroupParams:
@@ -278,10 +277,9 @@ class OptimizationParams(ParamGroup):
 
         super().__init__(parser, "Optimization Parameters")
 
-def get_combined_args(parser : ArgumentParser):
-    cmdlne_string = sys.argv[1:]
+def get_combined_args(parser : ArgumentParser, argv=None):
     cfgfile_string = "Namespace()"
-    args_cmdline = parser.parse_args(cmdlne_string)
+    args_cmdline = parser.parse_args(argv)
 
     try:
         cfgfilepath = os.path.join(args_cmdline.model_path, "cfg_args")

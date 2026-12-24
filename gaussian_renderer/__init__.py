@@ -15,7 +15,7 @@ import math
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 from scene.gaussian_model import GaussianModel
 
-def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False, density_probe=None):
+def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False, density_probe=None, gaussian_budget=None):
     ## view frustum filtering for acceleration    
     if visible_mask is None:
         visible_mask = torch.ones(pc.get_anchor.shape[0], dtype=torch.bool, device = pc.get_anchor.device)
@@ -83,6 +83,17 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     opacity = neural_opacity[mask]
     if gate is not None:
         opacity = opacity * gate[mask]
+    if gaussian_budget is not None:
+        if gaussian_budget < 1:
+            raise ValueError("gaussian_budget must be positive")
+        if opacity.shape[0] > gaussian_budget:
+            chosen = opacity[:, 0].topk(gaussian_budget, sorted=False).indices
+            keep = torch.zeros_like(opacity[:, 0], dtype=torch.bool)
+            keep[chosen] = True
+            selected = mask.nonzero(as_tuple=True)[0]
+            mask = torch.zeros_like(mask)
+            mask[selected[keep]] = True
+            opacity = opacity[keep]
 
     # get offset's color
     semantic_cluster_ids = pc.get_visible_semantic_cluster_ids(visible_mask)
@@ -136,7 +147,7 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     else:
         return xyz, color, opacity, scaling, rot
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None, gaussian_budget=None):
     """
     Render the scene. 
     
@@ -145,9 +156,9 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     is_training = pc.get_color_mlp.training
         
     if is_training:
-        xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, density_probe=density_probe)
+        xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, density_probe=density_probe, gaussian_budget=gaussian_budget)
     else:
-        xyz, color, opacity, scaling, rot = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training)
+        xyz, color, opacity, scaling, rot = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, gaussian_budget=gaussian_budget)
     
 
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means

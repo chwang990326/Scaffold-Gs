@@ -1,0 +1,149 @@
+"""Measure image quality and Gaussian counts under inference-only per-frame budgets."""
+
+import argparse
+import json
+from pathlib import Path
+from statistics import mean
+
+import lpips
+import torch
+
+from arguments import ModelParams, PipelineParams, get_combined_args
+from gaussian_renderer import prefilter_voxel, render
+from scene import Scene
+from scene.gaussian_model_seg import GaussianModel
+from utils.image_utils import psnr
+from utils.loss_utils import ssim
+
+
+def load_model(model_path, iteration):
+    parser = argparse.ArgumentParser()
+    model_params = ModelParams(parser, sentinel=True)
+    pipeline_params = PipelineParams(parser)
+    args = get_combined_args(parser, ["-m", str(model_path)])
+    model = model_params.extract(args)
+    pipeline = pipeline_params.extract(args)
+    gaussians = GaussianModel(
+        model.feat_dim, model.n_offsets, model.voxel_size, model.update_depth,
+        model.update_init_factor, model.update_hierachy_factor, model.use_feat_bank,
+        model.appearance_dim, model.ratio, model.add_opacity_dist, model.add_cov_dist,
+        model.add_color_dist, model.semantic_num_experts,
+    )
+    scene = Scene(model, gaussians, load_iteration=iteration, shuffle=False)
+    if gaussians.has_boundary_triangles:
+        raise ValueError("Budget evaluation currently supports Gaussian-only models.")
+    gaussians.eval()
+    gaussians.compile_color_modules_for_inference()
+    if gaussians.local_context_enabled:
+        gaussians.build_local_context_neighbors()
+    background = torch.full((3,), float(model.white_background), device="cuda")
+    return model, scene, gaussians, pipeline, background
+
+
+def render_frame(view, gaussians, pipeline, background, budget=None, visible=None):
+    if visible is None:
+        visible = prefilter_voxel(view, gaussians, pipeline, background)
+    return render(view, gaussians, pipeline, background, visible_mask=visible, gaussian_budget=budget)
+
+
+def calibration_counts(views, count, gaussians, pipeline, background):
+    count = min(len(views), count)
+    frames = {}
+    for i in range(count):
+        view = views[(2 * i + 1) * len(views) // (2 * count)]
+        pkg = render_frame(view, gaussians, pipeline, background)
+        frames[view.image_name] = pkg["radii"].numel()
+    return frames
+
+
+def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn):
+    records = {label: [] for label in budgets}
+    for view in views:
+        visible = prefilter_voxel(view, gaussians, pipeline, background)
+        target = (view.original_image[:3].to(background.device).clamp(0, 1) * 255).round()[None] / 255
+        for label, budget in budgets.items():
+            pkg = render_frame(view, gaussians, pipeline, background, budget, visible)
+            radii = pkg["radii"]
+            image = (pkg["render"].clamp(0, 1) * 255).round()[None] / 255
+            records[label].append({
+                "view": view.image_name,
+                "submitted": radii.numel(),
+                "visible": (radii > 0).sum().item(),
+                "PSNR": psnr(image, target).mean().item(),
+                "SSIM": ssim(image, target).mean().item(),
+                "LPIPS": lpips_fn(image, target).mean().item(),
+            })
+    return records
+
+
+@torch.no_grad()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference-model", required=True, type=Path)
+    parser.add_argument("--model", required=True, type=Path)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--iteration", type=int, default=30_000)
+    parser.add_argument("--calibration-views", type=int, default=24)
+    parser.add_argument("--ratios", type=float, nargs="+", default=[0.95, 0.90])
+    args = parser.parse_args()
+    if args.iteration < 1 or args.calibration_views < 1:
+        parser.error("iteration and calibration-views must be positive")
+    if any(not 0 < ratio <= 1 for ratio in args.ratios):
+        parser.error("ratios must be greater than zero and at most one")
+    if args.output_dir.resolve() in (args.model.resolve(), args.reference_model.resolve()):
+        parser.error("Use an output directory separate from the model directories")
+
+    model, scene, gaussians, pipeline, background = load_model(args.reference_model, args.iteration)
+    ref_settings = (model.source_path, model.resolution, model.images, model.white_background)
+    train_views = scene.getTrainCameras()
+    test_views = scene.getTestCameras()
+    if not train_views or not test_views:
+        raise ValueError("The reference model needs both training and held-out cameras.")
+    ref_views = [(v.image_name, v.image_width, v.image_height) for v in test_views]
+
+    calibration = calibration_counts(train_views, args.calibration_views, gaussians, pipeline, background)
+    reference_train_mean = mean(calibration.values())
+    budgets = {f"budget_{ratio:g}": max(1, int(reference_train_mean * ratio)) for ratio in args.ratios}
+    print(f"Reference train submission mean over {len(calibration)} views: {reference_train_mean:,.1f}")
+    print(f"Per-frame budgets: {budgets}")
+    lpips_fn = lpips.LPIPS(net="vgg").cuda().eval()
+    records = evaluate(test_views, gaussians, pipeline, background, {"reference": None}, lpips_fn)
+    del train_views, test_views, scene, gaussians, background
+    torch.cuda.empty_cache()
+
+    model, scene, gaussians, pipeline, background = load_model(args.model, args.iteration)
+    test_views = scene.getTestCameras()
+    if (
+        (model.source_path, model.resolution, model.images, model.white_background) != ref_settings
+        or [(v.image_name, v.image_width, v.image_height) for v in test_views] != ref_views
+    ):
+        raise ValueError("The two models must use the same test images, resolution and background.")
+    budgets = {"model_no_budget": None, **budgets}
+    records.update(evaluate(test_views, gaussians, pipeline, background, budgets, lpips_fn))
+
+    reference_mean = mean(row["submitted"] for row in records["reference"])
+    results = {}
+    for label, rows in records.items():
+        result = {key: mean(row[key] for row in rows) for key in ("submitted", "visible", "PSNR", "SSIM", "LPIPS")}
+        result["budget"] = budgets.get(label)
+        result["submitted_change_vs_reference_pct"] = 100 * (result["submitted"] / reference_mean - 1)
+        results[label] = result
+        print(f"{label}: {result['submitted']:,.0f} submitted, {result['visible']:,.0f} visible, "
+              f"PSNR {result['PSNR']:.4f}, SSIM {result['SSIM']:.5f}, LPIPS {result['LPIPS']:.5f}")
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "reference_model": str(args.reference_model.resolve()),
+        "model": str(args.model.resolve()),
+        "iteration": args.iteration,
+        "reference_train_mean_submitted": reference_train_mean,
+        "calibration_view_counts": calibration,
+        "test_views": len(test_views),
+        "results": results,
+    }
+    for name, data in (("summary.json", summary), ("per_view.json", records)):
+        (args.output_dir / name).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
