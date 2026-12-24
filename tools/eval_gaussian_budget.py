@@ -40,10 +40,10 @@ def load_model(model_path, iteration):
     return model, scene, gaussians, pipeline, background
 
 
-def render_frame(view, gaussians, pipeline, background, budget=None, visible=None):
+def render_frame(view, gaussians, pipeline, background, budget=None, visible=None, ranking="gated_opacity"):
     if visible is None:
         visible = prefilter_voxel(view, gaussians, pipeline, background)
-    return render(view, gaussians, pipeline, background, visible_mask=visible, gaussian_budget=budget)
+    return render(view, gaussians, pipeline, background, visible_mask=visible, gaussian_budget=budget, budget_ranking=ranking)
 
 
 def calibration_counts(views, count, gaussians, pipeline, background):
@@ -56,13 +56,15 @@ def calibration_counts(views, count, gaussians, pipeline, background):
     return frames
 
 
-def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn):
+def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn, rankings=None):
+    rankings = rankings or {}
     records = {label: [] for label in budgets}
     for view in views:
         visible = prefilter_voxel(view, gaussians, pipeline, background)
         target = (view.original_image[:3].to(background.device).clamp(0, 1) * 255).round()[None] / 255
         for label, budget in budgets.items():
-            pkg = render_frame(view, gaussians, pipeline, background, budget, visible)
+            pkg = render_frame(view, gaussians, pipeline, background, budget, visible,
+                               rankings.get(label, "gated_opacity"))
             radii = pkg["radii"]
             image = (pkg["render"].clamp(0, 1) * 255).round()[None] / 255
             records[label].append({
@@ -85,6 +87,8 @@ def main():
     parser.add_argument("--iteration", type=int, default=30_000)
     parser.add_argument("--calibration-views", type=int, default=24)
     parser.add_argument("--ratios", type=float, nargs="+", default=[0.95, 0.90])
+    parser.add_argument("--rankings", nargs="+", default=["gated_opacity"],
+                        choices=("raw_opacity", "gated_opacity", "pixel_contribution"))
     args = parser.parse_args()
     if args.iteration < 1 or args.calibration_views < 1:
         parser.error("iteration and calibration-views must be positive")
@@ -118,14 +122,21 @@ def main():
         or [(v.image_name, v.image_width, v.image_height) for v in test_views] != ref_views
     ):
         raise ValueError("The two models must use the same test images, resolution and background.")
-    budgets = {"model_no_budget": None, **budgets}
-    records.update(evaluate(test_views, gaussians, pipeline, background, budgets, lpips_fn))
+    rankings = {}
+    candidate_budgets = {"model_no_budget": None}
+    for label, budget in budgets.items():
+        for ranking in args.rankings:
+            name = label if args.rankings == ["gated_opacity"] else f"{label}_{ranking}"
+            candidate_budgets[name] = budget
+            rankings[name] = ranking
+    records.update(evaluate(test_views, gaussians, pipeline, background, candidate_budgets, lpips_fn, rankings))
 
     reference_mean = mean(row["submitted"] for row in records["reference"])
     results = {}
     for label, rows in records.items():
         result = {key: mean(row[key] for row in rows) for key in ("submitted", "visible", "PSNR", "SSIM", "LPIPS")}
-        result["budget"] = budgets.get(label)
+        result["budget"] = candidate_budgets.get(label)
+        result["ranking"] = rankings.get(label)
         result["submitted_change_vs_reference_pct"] = 100 * (result["submitted"] / reference_mean - 1)
         results[label] = result
         print(f"{label}: {result['submitted']:,.0f} submitted, {result['visible']:,.0f} visible, "
