@@ -13,6 +13,7 @@ from einops import repeat
 
 import math
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+from gaussian_renderer.budget_scoring import budget_features
 from scene.gaussian_model import GaussianModel
 
 def _budget_keep(scores, budget):
@@ -152,30 +153,9 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     else:
         return xyz, color, opacity, scaling, rot
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity"):
-    """
-    Render the scene. 
-    
-    Background tensor (bg_color) must be on GPU!
-    """
-    is_training = pc.get_color_mlp.training
-    if budget_ranking not in ("raw_opacity", "gated_opacity", "pixel_contribution"):
-        raise ValueError(f"Unknown budget ranking: {budget_ranking}")
-    rank_by_contribution = gaussian_budget is not None and budget_ranking == "pixel_contribution"
-    if rank_by_contribution and (is_training or gaussian_budget < 1):
-        raise ValueError("Pixel contribution ranking requires eval mode and a positive Gaussian budget")
-    generation_budget = None if rank_by_contribution else gaussian_budget
-        
-    if is_training:
-        xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, density_probe=density_probe, gaussian_budget=generation_budget, budget_ranking=budget_ranking)
-    else:
-        xyz, color, opacity, scaling, rot = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, gaussian_budget=generation_budget, budget_ranking=budget_ranking)
-    
-
-    # Set up rasterization configuration
+def _make_rasterizer(viewpoint_camera, pipe, bg_color, scaling_modifier):
     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
     tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
-
     raster_settings = GaussianRasterizationSettings(
         image_height=int(viewpoint_camera.image_height),
         image_width=int(viewpoint_camera.image_width),
@@ -190,20 +170,58 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         prefiltered=False,
         debug=pipe.debug
     )
+    return GaussianRasterizer(raster_settings=raster_settings)
 
-    rasterizer = GaussianRasterizer(raster_settings=raster_settings)
 
-    if rank_by_contribution and xyz.shape[0] > gaussian_budget:
-        # With geometry and opacity fixed, d(sum of the red pixels)/d(red_i) is sum_p T_i(p) * alpha_i(p).
-        with torch.enable_grad():
-            probe_color = color.detach().requires_grad_(True)
-            probe_image, _ = rasterizer(
-                means3D=xyz.detach(), means2D=torch.zeros_like(xyz), shs=None,
-                colors_precomp=probe_color, opacities=opacity.detach(),
-                scales=scaling.detach(), rotations=rot.detach(), cov3D_precomp=None,
-            )
-            contribution = torch.autograd.grad(probe_image[0].sum(), probe_color)[0][:, 0]
-        keep = _budget_keep(contribution, gaussian_budget)
+def _pixel_contribution(rasterizer, xyz, color, opacity, scaling, rot):
+    # With geometry and opacity fixed, d(sum of red pixels)/d(red_i) is sum_p T_i(p) * alpha_i(p).
+    with torch.enable_grad():
+        probe_color = color.detach().requires_grad_(True)
+        probe_image, _ = rasterizer(
+            means3D=xyz.detach(), means2D=torch.zeros_like(xyz), shs=None,
+            colors_precomp=probe_color, opacities=opacity.detach(),
+            scales=scaling.detach(), rotations=rot.detach(), cov3D_precomp=None,
+        )
+        return torch.autograd.grad(probe_image[0].sum(), probe_color)[0][:, 0]
+
+
+@torch.no_grad()
+def budget_teacher_view(camera, pc, pipe, bg_color, minimum_candidates):
+    visible = prefilter_voxel(camera, pc, pipe, bg_color)
+    xyz, color, opacity, scaling, rot = generate_neural_gaussians(camera, pc, visible)
+    if xyz.shape[0] <= minimum_candidates:
+        return None
+    rasterizer = _make_rasterizer(camera, pipe, bg_color, 1.0)
+    scores = _pixel_contribution(rasterizer, xyz, color, opacity, scaling, rot)
+    return xyz, opacity, scaling, scores
+
+
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", budget_ranker=None):
+    """Render a view with an optional Gaussian submission budget."""
+    is_training = pc.get_color_mlp.training
+    geometry_rankings = ("pixel_contribution", "projected_opacity", "learned_contribution")
+    if budget_ranking not in ("raw_opacity", "gated_opacity", *geometry_rankings):
+        raise ValueError(f"Unknown budget ranking: {budget_ranking}")
+    rank_after_geometry = gaussian_budget is not None and budget_ranking in geometry_rankings
+    if rank_after_geometry and (is_training or gaussian_budget < 1):
+        raise ValueError("Geometry-based budget ranking requires eval mode and a positive Gaussian budget")
+    if rank_after_geometry and budget_ranking == "learned_contribution" and budget_ranker is None:
+        raise ValueError("Learned contribution ranking needs a fitted ranker")
+    generation_budget = None if rank_after_geometry else gaussian_budget
+    if is_training:
+        xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, density_probe=density_probe, gaussian_budget=generation_budget, budget_ranking=budget_ranking)
+    else:
+        xyz, color, opacity, scaling, rot = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, gaussian_budget=generation_budget, budget_ranking=budget_ranking)
+
+    rasterizer = _make_rasterizer(viewpoint_camera, pipe, bg_color, scaling_modifier)
+    if rank_after_geometry and xyz.shape[0] > gaussian_budget:
+        if budget_ranking == "pixel_contribution":
+            scores = _pixel_contribution(rasterizer, xyz, color, opacity, scaling, rot)
+        else:
+            features = budget_features(viewpoint_camera, xyz, opacity, scaling * scaling_modifier)
+            scores = features[:, 0] + features[:, 1] if budget_ranking == "projected_opacity" else budget_ranker(features)
+            scores = scores.masked_fill((features[:, 6] == 0) | (opacity[:, 0] < 1.0 / 255), -torch.inf)
+        keep = _budget_keep(scores, gaussian_budget)
         xyz, color, opacity, scaling, rot = (tensor[keep] for tensor in (xyz, color, opacity, scaling, rot))
 
     # Keep the screen-space gradients used by the training density statistics.

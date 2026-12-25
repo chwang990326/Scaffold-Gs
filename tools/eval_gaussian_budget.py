@@ -10,6 +10,7 @@ import torch
 
 from arguments import ModelParams, PipelineParams, get_combined_args
 from gaussian_renderer import prefilter_voxel, render
+from gaussian_renderer.budget_scoring import GaussianBudgetRanker
 from scene import Scene
 from scene.gaussian_model_seg import GaussianModel
 from utils.image_utils import psnr
@@ -40,10 +41,10 @@ def load_model(model_path, iteration):
     return model, scene, gaussians, pipeline, background
 
 
-def render_frame(view, gaussians, pipeline, background, budget=None, visible=None, ranking="gated_opacity"):
+def render_frame(view, gaussians, pipeline, background, budget=None, visible=None, ranking="gated_opacity", ranker=None):
     if visible is None:
         visible = prefilter_voxel(view, gaussians, pipeline, background)
-    return render(view, gaussians, pipeline, background, visible_mask=visible, gaussian_budget=budget, budget_ranking=ranking)
+    return render(view, gaussians, pipeline, background, visible_mask=visible, gaussian_budget=budget, budget_ranking=ranking, budget_ranker=ranker)
 
 
 def calibration_counts(views, count, gaussians, pipeline, background):
@@ -56,7 +57,7 @@ def calibration_counts(views, count, gaussians, pipeline, background):
     return frames
 
 
-def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn, rankings=None):
+def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn, rankings=None, ranker=None):
     rankings = rankings or {}
     records = {label: [] for label in budgets}
     for view in views:
@@ -64,7 +65,7 @@ def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn, rankings
         target = (view.original_image[:3].to(background.device).clamp(0, 1) * 255).round()[None] / 255
         for label, budget in budgets.items():
             pkg = render_frame(view, gaussians, pipeline, background, budget, visible,
-                               rankings.get(label, "gated_opacity"))
+                               rankings.get(label, "gated_opacity"), ranker)
             radii = pkg["radii"]
             image = (pkg["render"].clamp(0, 1) * 255).round()[None] / 255
             records[label].append({
@@ -88,12 +89,15 @@ def main():
     parser.add_argument("--calibration-views", type=int, default=24)
     parser.add_argument("--ratios", type=float, nargs="+", default=[0.95, 0.90])
     parser.add_argument("--rankings", nargs="+", default=["gated_opacity"],
-                        choices=("raw_opacity", "gated_opacity", "pixel_contribution"))
+                        choices=("raw_opacity", "gated_opacity", "pixel_contribution", "projected_opacity", "learned_contribution"))
+    parser.add_argument("--ranker", type=Path, help="Checkpoint from tools.train_gaussian_ranker")
     args = parser.parse_args()
     if args.iteration < 1 or args.calibration_views < 1:
         parser.error("iteration and calibration-views must be positive")
     if any(not 0 < ratio <= 1 for ratio in args.ratios):
         parser.error("ratios must be greater than zero and at most one")
+    if "learned_contribution" in args.rankings and args.ranker is None:
+        parser.error("learned_contribution requires --ranker")
     if args.output_dir.resolve() in (args.model.resolve(), args.reference_model.resolve()):
         parser.error("Use an output directory separate from the model directories")
 
@@ -129,7 +133,12 @@ def main():
             name = label if args.rankings == ["gated_opacity"] else f"{label}_{ranking}"
             candidate_budgets[name] = budget
             rankings[name] = ranking
-    records.update(evaluate(test_views, gaussians, pipeline, background, candidate_budgets, lpips_fn, rankings))
+    ranker = None
+    if args.ranker is not None:
+        checkpoint = torch.load(args.ranker, map_location="cuda", weights_only=True)
+        ranker = GaussianBudgetRanker().cuda().eval()
+        ranker.load_state_dict(checkpoint["state_dict"])
+    records.update(evaluate(test_views, gaussians, pipeline, background, candidate_budgets, lpips_fn, rankings, ranker))
 
     reference_mean = mean(row["submitted"] for row in records["reference"])
     results = {}
@@ -150,6 +159,7 @@ def main():
         "reference_train_mean_submitted": reference_train_mean,
         "calibration_view_counts": calibration,
         "test_views": len(test_views),
+        "ranker": str(args.ranker.resolve()) if args.ranker is not None else None,
         "results": results,
     }
     for name, data in (("summary.json", summary), ("per_view.json", records)):
