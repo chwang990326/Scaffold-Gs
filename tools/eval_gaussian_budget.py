@@ -89,7 +89,8 @@ def main():
     parser.add_argument("--calibration-views", type=int, default=24)
     parser.add_argument("--ratios", type=float, nargs="+", default=[0.95, 0.90])
     parser.add_argument("--rankings", nargs="+", default=["gated_opacity"],
-                        choices=("raw_opacity", "gated_opacity", "pixel_contribution", "projected_opacity", "learned_contribution"))
+                        choices=("raw_opacity", "gated_opacity", "pixel_contribution", "projected_opacity",
+                                 "learned_contribution", "coarse_occlusion"))
     parser.add_argument("--ranker", type=Path, help="Checkpoint from tools.train_gaussian_ranker")
     args = parser.parse_args()
     if args.iteration < 1 or args.calibration_views < 1:

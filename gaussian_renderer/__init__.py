@@ -13,7 +13,7 @@ from einops import repeat
 
 import math
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
-from gaussian_renderer.budget_scoring import budget_features
+from gaussian_renderer.budget_scoring import budget_features, coarse_occlusion_scores
 from scene.gaussian_model import GaussianModel
 
 def _budget_keep(scores, budget):
@@ -199,7 +199,7 @@ def budget_teacher_view(camera, pc, pipe, bg_color, minimum_candidates):
 def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", budget_ranker=None):
     """Render a view with an optional Gaussian submission budget."""
     is_training = pc.get_color_mlp.training
-    geometry_rankings = ("pixel_contribution", "projected_opacity", "learned_contribution")
+    geometry_rankings = ("pixel_contribution", "projected_opacity", "learned_contribution", "coarse_occlusion")
     if budget_ranking not in ("raw_opacity", "gated_opacity", *geometry_rankings):
         raise ValueError(f"Unknown budget ranking: {budget_ranking}")
     rank_after_geometry = gaussian_budget is not None and budget_ranking in geometry_rankings
@@ -217,6 +217,8 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     if rank_after_geometry and xyz.shape[0] > gaussian_budget:
         if budget_ranking == "pixel_contribution":
             scores = _pixel_contribution(rasterizer, xyz, color, opacity, scaling, rot)
+        elif budget_ranking == "coarse_occlusion":
+            scores = coarse_occlusion_scores(viewpoint_camera, xyz, opacity, scaling * scaling_modifier)
         else:
             features = budget_features(viewpoint_camera, xyz, opacity, scaling * scaling_modifier)
             scores = features[:, 0] + features[:, 1] if budget_ranking == "projected_opacity" else budget_ranker(features)
