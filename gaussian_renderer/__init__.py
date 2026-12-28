@@ -95,9 +95,11 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
             raise ValueError("gaussian_budget must be positive")
         if opacity.shape[0] > gaussian_budget:
             if stage_timer is not None:
-                stage_timer("topk_and_gather")
+                stage_timer("topk_selection")
             scores = neural_opacity[mask, 0] if budget_ranking == "raw_opacity" else opacity[:, 0]
             keep = _budget_keep(scores, gaussian_budget)
+            if stage_timer is not None:
+                stage_timer("index_gather")
             selected = mask.nonzero(as_tuple=True)[0]
             mask = torch.zeros_like(mask)
             mask[selected[keep]] = True
@@ -200,7 +202,7 @@ def budget_teacher_view(camera, pc, pipe, bg_color, minimum_candidates):
     return xyz, opacity, scaling, scores
 
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", budget_ranker=None, stage_timer=None):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", budget_ranker=None, stage_timer=None, budget_gather="boolean_mask", budget_selection=None):
     """Render a view with an optional Gaussian submission budget."""
     is_training = pc.get_color_mlp.training
     geometry_rankings = ("pixel_contribution", "projected_opacity", "learned_contribution", "coarse_occlusion")
@@ -211,6 +213,10 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         raise ValueError("Geometry-based budget ranking requires eval mode and a positive Gaussian budget")
     if rank_after_geometry and budget_ranking == "learned_contribution" and budget_ranker is None:
         raise ValueError("Learned contribution ranking needs a fitted ranker")
+    if budget_gather not in ("boolean_mask", "shared_indices"):
+        raise ValueError(f"Unknown budget gather implementation: {budget_gather}")
+    if budget_gather == "shared_indices" and not rank_after_geometry:
+        raise ValueError("Shared-index gather needs geometry-based budget ranking")
     generation_budget = None if rank_after_geometry else gaussian_budget
     if stage_timer is not None:
         stage_timer("gaussian_decode")
@@ -234,9 +240,21 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             scores = features[:, 0] + features[:, 1] if budget_ranking == "projected_opacity" else budget_ranker(features)
             scores = scores.masked_fill((features[:, 6] == 0) | (opacity[:, 0] < 1.0 / 255), -torch.inf)
         if stage_timer is not None:
-            stage_timer("topk_and_gather")
+            stage_timer("topk_selection")
         keep = _budget_keep(scores, gaussian_budget)
-        xyz, color, opacity, scaling, rot = (tensor[keep] for tensor in (xyz, color, opacity, scaling, rot))
+        if stage_timer is not None:
+            stage_timer("index_gather")
+        tensors = (xyz, color, opacity, scaling, rot)
+        if budget_gather == "shared_indices":
+            # nonzero preserves candidate order, including after an unsorted Top-K.
+            indices = keep.nonzero(as_tuple=True)[0]
+            xyz, color, opacity, scaling, rot = (tensor.index_select(0, indices) for tensor in tensors)
+        else:
+            xyz, color, opacity, scaling, rot = (tensor[keep] for tensor in tensors)
+            if budget_selection is not None:
+                indices = keep.nonzero(as_tuple=True)[0]
+        if budget_selection is not None:
+            budget_selection["indices"] = indices
 
     # Keep the screen-space gradients used by the training density statistics.
     if stage_timer is not None:

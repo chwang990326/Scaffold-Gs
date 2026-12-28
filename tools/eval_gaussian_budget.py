@@ -43,13 +43,14 @@ def load_model(model_path, iteration):
     return model, scene, gaussians, pipeline, background
 
 
-def render_frame(view, gaussians, pipeline, background, budget=None, visible=None, ranking="gated_opacity", ranker=None, stage_timer=None):
+def render_frame(view, gaussians, pipeline, background, budget=None, visible=None, ranking="gated_opacity", ranker=None, stage_timer=None, gather="boolean_mask", selection=None):
     if visible is None:
         if stage_timer is not None:
             stage_timer("anchor_prefilter")
         visible = prefilter_voxel(view, gaussians, pipeline, background)
     return render(view, gaussians, pipeline, background, visible_mask=visible, gaussian_budget=budget,
-                  budget_ranking=ranking, budget_ranker=ranker, stage_timer=stage_timer)
+                  budget_ranking=ranking, budget_ranker=ranker, stage_timer=stage_timer,
+                  budget_gather=gather, budget_selection=selection)
 
 
 def calibration_counts(views, count, gaussians, pipeline, background):
@@ -62,16 +63,34 @@ def calibration_counts(views, count, gaussians, pipeline, background):
     return frames
 
 
-def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn, rankings=None, ranker=None):
+def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn, rankings=None, ranker=None, gather_pairs=None):
     rankings = rankings or {}
+    gather_pairs = gather_pairs or {}
+    validation_baselines = set(gather_pairs.values())
     records = {label: [] for label in budgets}
     for view in views:
+        baseline_renders = {}
         visible = prefilter_voxel(view, gaussians, pipeline, background)
         target = (view.original_image[:3].to(background.device).clamp(0, 1) * 255).round()[None] / 255
         for label, budget in budgets.items():
+            optimized = label in gather_pairs
+            selection = {} if optimized or label in validation_baselines else None
             pkg = render_frame(view, gaussians, pipeline, background, budget, visible,
-                               rankings.get(label, "gated_opacity"), ranker)
+                               rankings.get(label, "gated_opacity"), ranker,
+                               gather="shared_indices" if optimized else "boolean_mask",
+                               selection=selection)
             radii = pkg["radii"]
+            if label in validation_baselines:
+                baseline_renders[label] = (selection.get("indices"), radii, pkg["render"])
+            if optimized:
+                previous_indices, previous_radii, previous_render = baseline_renders[gather_pairs[label]]
+                indices = selection.get("indices")
+                if (indices is None) != (previous_indices is None) or (
+                    indices is not None and not torch.equal(indices, previous_indices)
+                ):
+                    raise RuntimeError(f"{view.image_name} {label}: selected candidate indices differ")
+                if not torch.equal(radii, previous_radii) or not torch.equal(pkg["render"], previous_render):
+                    raise RuntimeError(f"{view.image_name} {label}: radii or rendered RGB differ")
             image = (pkg["render"].clamp(0, 1) * 255).round()[None] / 255
             records[label].append({
                 "view": view.image_name,
@@ -106,9 +125,10 @@ class CudaStageTimer:
         return totals
 
 
-def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker, repeats, profile_stages=False):
+def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker, repeats, profile_stages=False, gather_pairs=None):
     # Include camera prefiltering, scoring, Top-K and rendering. Exclude image metrics and disk I/O.
     modes = [label for label in budgets if rankings.get(label) != "pixel_contribution"]
+    gather_pairs = gather_pairs or {}
     timings = {label: [] for label in modes}
     stage_trials = {label: [] for label in modes}
     topk_counts = {label: [] for label in modes}
@@ -124,7 +144,8 @@ def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker,
                     timer.reset()
                 start = perf_counter()
                 render_frame(view, gaussians, pipeline, background, budgets[label],
-                             ranking=rankings.get(label, "gated_opacity"), ranker=ranker, stage_timer=timer)
+                             ranking=rankings.get(label, "gated_opacity"), ranker=ranker, stage_timer=timer,
+                             gather="shared_indices" if label in gather_pairs else "boolean_mask")
                 if timer is not None:
                     timer(None)
                 torch.cuda.synchronize()
@@ -133,7 +154,7 @@ def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker,
                     stages = timer.milliseconds()
                     for stage, elapsed in stages.items():
                         trial_stages[label][stage] += elapsed
-                    trial_topk[label] += "topk_and_gather" in stages
+                    trial_topk[label] += "topk_selection" in stages
         if trial > 0:
             for label in modes:
                 timings[label].append(mean(trial_times[label]))
@@ -180,6 +201,8 @@ def main():
                         help="Time complete frames after one warm-up pass. Use an otherwise idle GPU.")
     parser.add_argument("--profile-stages", action="store_true",
                         help="Also split the rendering path into CUDA-event intervals in a separate pass.")
+    parser.add_argument("--compare-gather", action="store_true",
+                        help="Compare the coarse-occlusion gather paths and require exact outputs per view.")
     args = parser.parse_args()
     if args.iteration < 1 or args.calibration_views < 1:
         parser.error("iteration and calibration-views must be positive")
@@ -189,6 +212,8 @@ def main():
         parser.error("timing-repeats cannot be negative")
     if args.profile_stages and args.timing_repeats < 1:
         parser.error("profile-stages requires at least one timing repeat")
+    if args.compare_gather and "coarse_occlusion" not in args.rankings:
+        parser.error("compare-gather requires coarse_occlusion in --rankings")
     if "learned_contribution" in args.rankings and args.ranker is None:
         parser.error("learned_contribution requires --ranker")
     if args.output_dir.resolve() in (args.model.resolve(), args.reference_model.resolve()):
@@ -229,23 +254,32 @@ def main():
         raise ValueError("The two models must use the same test images, resolution and background.")
     rankings = {}
     candidate_budgets = {"model_no_budget": None}
+    gather_pairs = {}
     for label, budget in budgets.items():
         for ranking in args.rankings:
             name = label if args.rankings == ["gated_opacity"] else f"{label}_{ranking}"
             candidate_budgets[name] = budget
             rankings[name] = ranking
+            if args.compare_gather and ranking == "coarse_occlusion":
+                optimized = f"{name}_shared_indices"
+                candidate_budgets[optimized] = budget
+                rankings[optimized] = ranking
+                gather_pairs[optimized] = name
     ranker = None
     if args.ranker is not None:
         checkpoint = torch.load(args.ranker, map_location="cuda", weights_only=True)
         ranker = GaussianBudgetRanker().cuda().eval()
         ranker.load_state_dict(checkpoint["state_dict"])
-    records.update(evaluate(test_views, gaussians, pipeline, background, candidate_budgets, lpips_fn, rankings, ranker))
+    records.update(evaluate(test_views, gaussians, pipeline, background, candidate_budgets,
+                            lpips_fn, rankings, ranker, gather_pairs))
+    if gather_pairs:
+        print(f"Gather comparison verified ordered indices, radii and RGB in {len(test_views)} test views.")
     if args.timing_repeats:
         timings.update(benchmark(test_views, gaussians, pipeline, background, candidate_budgets,
-                                 rankings, ranker, args.timing_repeats))
+                                 rankings, ranker, args.timing_repeats, gather_pairs=gather_pairs))
     if args.profile_stages:
         stage_timings.update(benchmark(test_views, gaussians, pipeline, background, candidate_budgets,
-                                       rankings, ranker, args.timing_repeats, profile_stages=True))
+                                       rankings, ranker, args.timing_repeats, profile_stages=True, gather_pairs=gather_pairs))
 
     reference_mean = mean(row["submitted"] for row in records["reference"])
     results = {}
@@ -267,6 +301,7 @@ def main():
         "calibration_view_counts": calibration,
         "test_views": len(test_views),
         "ranker": str(args.ranker.resolve()) if args.ranker is not None else None,
+        "gather_ab_verified_views": {label: len(records[label]) for label in gather_pairs},
         "results": results,
     }
     for name, data in (("summary.json", summary), ("per_view.json", records)):
