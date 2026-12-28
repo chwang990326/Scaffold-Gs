@@ -22,7 +22,7 @@ def _budget_keep(scores, budget):
     return keep
 
 
-def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", stage_timer=None):
+def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", stage_timer=None, deferred_color=None, budget_selection=None):
     ## view frustum filtering for acceleration    
     if visible_mask is None:
         visible_mask = torch.ones(pc.get_anchor.shape[0], dtype=torch.bool, device = pc.get_anchor.device)
@@ -119,7 +119,18 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
             color_input = cat_local_view
         else:
             color_input = cat_local_view_wodist
-    color = pc.predict_color(color_input, semantic_cluster_ids, visible_mask=visible_mask)
+    if deferred_color is not None:
+        deferred_color.update(inputs=color_input, cluster_ids=semantic_cluster_ids,
+                              visible=visible_mask, slots=mask)
+        color = None
+    else:
+        if stage_timer is not None:
+            stage_timer("color_prediction")
+        color = pc.predict_color(color_input, semantic_cluster_ids, visible_mask=visible_mask)
+        if stage_timer is not None:
+            stage_timer("gaussian_decode")
+        if budget_selection is not None:
+            budget_selection["color_anchors"] = color_input.shape[0]
     if density_probe is not None and density_probe.get("ablate") and semantic_cluster_ids is not None:
         if pc.has_semantic_color_experts() and pc.semantic_expert_blend > 0 and mask.any():
             routed = (semantic_cluster_ids >= 0) & (semantic_cluster_ids < len(pc.mlp_color_experts))
@@ -127,7 +138,6 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
                 base = pc.apply_local_context_color(pc.mlp_color_fallback(color_input), visible_mask)
                 density_probe["base_color"] = base.reshape(-1, 3)[mask]
                 density_probe["routed"] = routed.repeat_interleave(pc.n_offsets)[mask]
-    color = color.reshape([anchor.shape[0]*pc.n_offsets, 3])# [mask]
 
     # get offset's cov
     if pc.add_cov_dist:
@@ -142,9 +152,13 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     # combine for parallel masking
     concatenated = torch.cat([grid_scaling, anchor], dim=-1)
     concatenated_repeated = repeat(concatenated, 'n (c) -> (n k) (c)', k=pc.n_offsets)
-    concatenated_all = torch.cat([concatenated_repeated, color, scale_rot, offsets], dim=-1)
-    masked = concatenated_all[mask]
-    scaling_repeat, repeat_anchor, color, scale_rot, offsets = masked.split([6, 3, 3, 7, 3], dim=-1)
+    if color is None:
+        masked = torch.cat([concatenated_repeated, scale_rot, offsets], dim=-1)[mask]
+        scaling_repeat, repeat_anchor, scale_rot, offsets = masked.split([6, 3, 7, 3], dim=-1)
+    else:
+        color = color.reshape(anchor.shape[0] * pc.n_offsets, 3)
+        masked = torch.cat([concatenated_repeated, color, scale_rot, offsets], dim=-1)[mask]
+        scaling_repeat, repeat_anchor, color, scale_rot, offsets = masked.split([6, 3, 3, 7, 3], dim=-1)
     
     # post-process cov
     scaling = scaling_repeat[:,3:] * torch.sigmoid(scale_rot[:,:3]) # * (1+torch.sigmoid(repeat_dist))
@@ -202,7 +216,39 @@ def budget_teacher_view(camera, pc, pipe, bg_color, minimum_candidates):
     return xyz, opacity, scaling, scores
 
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", budget_ranker=None, stage_timer=None, budget_gather="boolean_mask", budget_selection=None):
+def _retained_colors(pc, deferred_color, indices, stage_timer, budget_selection):
+    if stage_timer is not None:
+        stage_timer("color_input_gather")
+    slots = deferred_color["slots"].nonzero(as_tuple=True)[0]
+    if indices is not None:
+        slots = slots.index_select(0, indices)
+    owners = slots // pc.n_offsets
+    anchors, color_rows = torch.unique_consecutive(owners, return_inverse=True)
+    inputs = deferred_color["inputs"]
+    cluster_ids = deferred_color["cluster_ids"]
+    if len(anchors) != len(inputs):
+        inputs = inputs.index_select(0, anchors)
+        if cluster_ids is not None:
+            cluster_ids = cluster_ids.index_select(0, anchors)
+    selected_visible = None
+    if getattr(pc, "local_context_enabled", False) and pc.local_context_is_ready():
+        visible = deferred_color["visible"]
+        if len(anchors) == deferred_color["inputs"].shape[0]:
+            selected_visible = visible
+        else:
+            selected_visible = torch.zeros_like(visible)
+            selected_visible[visible.nonzero(as_tuple=True)[0].index_select(0, anchors)] = True
+    if budget_selection is not None:
+        budget_selection["color_anchors"] = len(anchors)
+    if stage_timer is not None:
+        stage_timer("color_prediction")
+    colors = pc.predict_color(inputs, cluster_ids, visible_mask=selected_visible)
+    if stage_timer is not None:
+        stage_timer("color_output_gather")
+    return colors.reshape(-1, pc.n_offsets, 3)[color_rows, slots % pc.n_offsets].contiguous()
+
+
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", budget_ranker=None, stage_timer=None, budget_gather="boolean_mask", budget_selection=None, late_color=False):
     """Render a view with an optional Gaussian submission budget."""
     is_training = pc.get_color_mlp.training
     geometry_rankings = ("pixel_contribution", "projected_opacity", "learned_contribution", "coarse_occlusion")
@@ -217,17 +263,21 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         raise ValueError(f"Unknown budget gather implementation: {budget_gather}")
     if budget_gather == "shared_indices" and not rank_after_geometry:
         raise ValueError("Shared-index gather needs geometry-based budget ranking")
+    if late_color and (not rank_after_geometry or budget_ranking != "coarse_occlusion" or budget_gather != "shared_indices"):
+        raise ValueError("Late color needs coarse-occlusion evaluation with shared indices")
     generation_budget = None if rank_after_geometry else gaussian_budget
+    deferred_color = {} if late_color else None
     if stage_timer is not None:
         stage_timer("gaussian_decode")
     if is_training:
         xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, density_probe=density_probe, gaussian_budget=generation_budget, budget_ranking=budget_ranking, stage_timer=stage_timer)
     else:
-        xyz, color, opacity, scaling, rot = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, gaussian_budget=generation_budget, budget_ranking=budget_ranking, stage_timer=stage_timer)
+        xyz, color, opacity, scaling, rot = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, gaussian_budget=generation_budget, budget_ranking=budget_ranking, stage_timer=stage_timer, deferred_color=deferred_color, budget_selection=budget_selection)
 
     if stage_timer is not None:
         stage_timer("rasterizer_setup")
     rasterizer = _make_rasterizer(viewpoint_camera, pipe, bg_color, scaling_modifier)
+    indices = None
     if rank_after_geometry and xyz.shape[0] > gaussian_budget:
         if budget_ranking == "pixel_contribution":
             scores = _pixel_contribution(rasterizer, xyz, color, opacity, scaling, rot)
@@ -248,13 +298,18 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         if budget_gather == "shared_indices":
             # nonzero preserves candidate order, including after an unsorted Top-K.
             indices = keep.nonzero(as_tuple=True)[0]
-            xyz, color, opacity, scaling, rot = (tensor.index_select(0, indices) for tensor in tensors)
+            xyz, color, opacity, scaling, rot = (
+                tensor.index_select(0, indices) if tensor is not None else None for tensor in tensors
+            )
         else:
             xyz, color, opacity, scaling, rot = (tensor[keep] for tensor in tensors)
             if budget_selection is not None:
                 indices = keep.nonzero(as_tuple=True)[0]
         if budget_selection is not None:
             budget_selection["indices"] = indices
+
+    if deferred_color is not None:
+        color = _retained_colors(pc, deferred_color, indices, stage_timer, budget_selection)
 
     # Keep the screen-space gradients used by the training density statistics.
     if stage_timer is not None:

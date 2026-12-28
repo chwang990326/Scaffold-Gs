@@ -11,19 +11,26 @@ export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
 timing=0
 profile=0
 gather_ab=0
-if [[ ${1:-} == --timing || ${1:-} == --profile || ${1:-} == --gather-ab ]]; then
+late_color_ab=0
+if [[ ${1:-} == --timing || ${1:-} == --profile || ${1:-} == --gather-ab || ${1:-} == --late-color-ab ]]; then
   timing=1
-  if [[ $1 == --profile || $1 == --gather-ab ]]; then
+  if [[ $1 != --timing ]]; then
     profile=1
   fi
   if [[ $1 == --gather-ab ]]; then
     gather_ab=1
+  fi
+  if [[ $1 == --late-color-ab ]]; then
+    late_color_ab=1
   fi
   shift
 fi
 scenes=("$@")
 if [[ ${#scenes[@]} -eq 0 ]]; then
   scenes=(bicycle stump room)
+  if (( late_color_ab )); then
+    scenes=(room)
+  fi
 fi
 
 for scene in "${scenes[@]}"; do
@@ -69,6 +76,10 @@ fi
 if (( gather_ab )); then
   stage=budget_95_gather_ab
   extra+=(--compare-gather)
+fi
+if (( late_color_ab )); then
+  stage=budget_95_late_color_ab
+  extra+=(--compare-late-color)
 fi
 
 for scene in "${scenes[@]}"; do
@@ -133,7 +144,7 @@ for scene in sys.argv[3:]:
         "worst_psnr_delta_vs_reference": round(worst_delta, 5),
         "worst_view": worst_view,
     }
-    if stage in ("budget_95_timing", "budget_95_profile", "budget_95_gather_ab"):
+    if stage in ("budget_95_timing", "budget_95_profile", "budget_95_gather_ab", "budget_95_late_color_ab"):
         timing = json.loads((folder / "timings.json").read_text(encoding="utf-8"))["timings"]
         row.update(
             reference_ms=round(timing["reference"]["median_ms_per_frame"], 4),
@@ -144,14 +155,15 @@ for scene in sys.argv[3:]:
         )
     else:
         row["pixel_contribution_psnr"] = round(result["budget_0.95_pixel_contribution"]["PSNR"], 5)
-    if stage in ("budget_95_profile", "budget_95_gather_ab"):
+    if stage in ("budget_95_profile", "budget_95_gather_ab", "budget_95_late_color_ab"):
         stages = json.loads((folder / "stage_timings.json").read_text(encoding="utf-8"))["stage_timings"]
         coarse_profile = stages[label]
         coarse_stages = coarse_profile["median_stage_ms_per_frame"]
         raw_stages = stages["budget_0.95_raw_opacity"]["median_stage_ms_per_frame"]
         for key, mode, stage_name in (
             ("coarse_prefilter_ms", label, "anchor_prefilter"),
-            ("coarse_decode_ms", label, "gaussian_decode"),
+            ("coarse_geometry_decode_ms", label, "gaussian_decode"),
+            ("coarse_color_prediction_ms", label, "color_prediction"),
             ("coarse_projection_ms", label, "projection"),
             ("coarse_tile_ms", label, "tile_statistics"),
             ("coarse_topk_selection_ms", label, "topk_selection"),
@@ -162,6 +174,7 @@ for scene in sys.argv[3:]:
             ("reference_raster_ms", "reference", "rasterization"),
         ):
             row[key] = round(stages[mode]["median_stage_ms_per_frame"].get(stage_name, 0), 4)
+        row["coarse_decode_ms"] = round(coarse_stages["gaussian_decode"] + coarse_stages["color_prediction"], 4)
         row["coarse_topk_ms"] = round(coarse_stages.get("topk_selection", 0) + coarse_stages.get("index_gather", 0), 4)
         row["raw_topk_ms"] = round(raw_stages.get("topk_selection", 0) + raw_stages.get("index_gather", 0), 4)
         row["coarse_topk_frames"] = coarse_profile["topk_frames_per_trial"][0]
@@ -179,6 +192,28 @@ for scene in sys.argv[3:]:
             index_gather_saved_ms=round(gather_ms - optimized_gather_ms, 4),
             shared_frame_ms=round(optimized_ms, 4),
             frame_saved_ms=round(coarse_ms - optimized_ms, 4),
+        )
+    if stage == "budget_95_late_color_ab":
+        early, late = f"{label}_shared_indices", f"{label}_late_color"
+        early_stages = stages[early]["median_stage_ms_per_frame"]
+        late_stages = stages[late]["median_stage_ms_per_frame"]
+        early_ms = timing[early]["median_ms_per_frame"]
+        late_ms = timing[late]["median_ms_per_frame"]
+        early_anchors, late_anchors = result[early]["color_anchors"], result[late]["color_anchors"]
+        row.update(
+            late_color_verified_views=summary["late_color_ab_verified_views"][late],
+            max_abs_rgb_error=result[late]["rgb_max_abs_error"],
+            early_color_anchors=round(early_anchors),
+            late_color_anchors=round(late_anchors),
+            color_anchors_saved_pct=round(100 * (1 - late_anchors / early_anchors), 4),
+            early_color_prediction_ms=round(early_stages["color_prediction"], 4),
+            late_color_prediction_ms=round(late_stages["color_prediction"], 4),
+            late_color_input_gather_ms=round(late_stages["color_input_gather"], 4),
+            late_color_output_gather_ms=round(late_stages["color_output_gather"], 4),
+            early_color_frame_ms=round(early_ms, 4),
+            late_color_frame_ms=round(late_ms, 4),
+            late_color_frame_saved_ms=round(early_ms - late_ms, 4),
+            late_color_psnr_delta=round(result[late]["PSNR"] - result[early]["PSNR"], 6),
         )
     rows.append(row)
 
