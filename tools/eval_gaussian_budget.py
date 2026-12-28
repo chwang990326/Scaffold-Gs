@@ -18,6 +18,8 @@ from scene.gaussian_model_seg import GaussianModel
 from utils.image_utils import psnr
 from utils.loss_utils import ssim
 
+COLOR_STAGES = {"expert_routing", "expert_input_gather", "expert_mlp_forward", "expert_writeback", "color_local_context"}
+
 
 def load_model(model_path, iteration):
     parser = argparse.ArgumentParser()
@@ -120,9 +122,10 @@ def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn, rankings
 
 
 class CudaStageTimer:
-    def __init__(self):
+    def __init__(self, profile_color=False):
         self.events = []
         self.labels = []
+        self.profile_color = profile_color
 
     def reset(self):
         self.labels.clear()
@@ -141,7 +144,7 @@ class CudaStageTimer:
         return totals
 
 
-def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker, repeats, profile_stages=False, gather_pairs=None, late_color_pairs=None):
+def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker, repeats, profile_stages=False, gather_pairs=None, late_color_pairs=None, profile_color=False):
     # Include camera prefiltering, scoring, Top-K and rendering. Exclude image metrics and disk I/O.
     modes = [label for label in budgets if rankings.get(label) != "pixel_contribution"]
     gather_pairs = gather_pairs or {}
@@ -150,7 +153,7 @@ def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker,
     timings = {label: [] for label in modes}
     stage_trials = {label: [] for label in modes}
     topk_counts = {label: [] for label in modes}
-    timer = CudaStageTimer() if profile_stages else None
+    timer = CudaStageTimer(profile_color=profile_color) if profile_stages or profile_color else None
     for trial in range(repeats + 1):
         trial_times = {label: [] for label in modes}
         trial_stages = {label: defaultdict(float) for label in modes}
@@ -172,7 +175,8 @@ def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker,
                 if timer is not None and trial > 0:
                     stages = timer.milliseconds()
                     for stage, elapsed in stages.items():
-                        trial_stages[label][stage] += elapsed
+                        if not profile_color or stage in COLOR_STAGES:
+                            trial_stages[label][stage] += elapsed
                     trial_topk[label] += "topk_selection" in stages
         if trial > 0:
             for label in modes:
@@ -224,6 +228,8 @@ def main():
                         help="Compare the coarse-occlusion gather paths and require exact outputs per view.")
     parser.add_argument("--compare-late-color", action="store_true",
                         help="Compare color prediction before and after the same indexed coarse-occlusion budget.")
+    parser.add_argument("--profile-color", action="store_true",
+                        help="Measure expert routing, per-expert input gathering, MLP and writeback separately.")
     args = parser.parse_args()
     if args.iteration < 1 or args.calibration_views < 1:
         parser.error("iteration and calibration-views must be positive")
@@ -237,6 +243,8 @@ def main():
         parser.error("compare-gather requires coarse_occlusion in --rankings")
     if args.compare_late_color and "coarse_occlusion" not in args.rankings:
         parser.error("compare-late-color requires coarse_occlusion in --rankings")
+    if args.profile_color and (not args.compare_late_color or args.timing_repeats < 1):
+        parser.error("profile-color needs compare-late-color and at least one timing repeat")
     if "learned_contribution" in args.rankings and args.ranker is None:
         parser.error("learned_contribution requires --ranker")
     if args.output_dir.resolve() in (args.model.resolve(), args.reference_model.resolve()):
@@ -314,6 +322,13 @@ def main():
         stage_timings.update(benchmark(test_views, gaussians, pipeline, background, candidate_budgets,
                                        rankings, ranker, args.timing_repeats, profile_stages=True,
                                        gather_pairs=gather_pairs, late_color_pairs=late_color_pairs))
+    color_timings = {}
+    if args.profile_color:
+        color_labels = set(late_color_pairs) | set(late_color_pairs.values())
+        color_budgets = {label: budget for label, budget in candidate_budgets.items() if label in color_labels}
+        color_timings = benchmark(test_views, gaussians, pipeline, background, color_budgets,
+                                  rankings, ranker, args.timing_repeats, late_color_pairs=late_color_pairs,
+                                  profile_color=True)
 
     reference_mean = mean(row["submitted"] for row in records["reference"])
     results = {}
@@ -356,6 +371,11 @@ def main():
                       "warmup_passes": 1, "method": "CUDA event intervals; skipped stages count as zero",
                       "stage_timings": stage_timings}
         (args.output_dir / "stage_timings.json").write_text(json.dumps(stage_file, indent=2) + "\n", encoding="utf-8")
+    if color_timings:
+        color_file = {"test_views": len(test_views), "repeats": args.timing_repeats,
+                      "warmup_passes": 1, "method": "CUDA event intervals; repeated expert stages are summed",
+                      "color_timings": color_timings}
+        (args.output_dir / "color_timings.json").write_text(json.dumps(color_file, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

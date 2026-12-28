@@ -595,7 +595,7 @@ class GaussianModel:
         blend = float(max(0.0, min(1.0, self.local_context_blend)))
         return color + blend * (context_color - color)
 
-    def predict_color(self, color_input, semantic_cluster_ids=None, visible_mask=None):
+    def predict_color(self, color_input, semantic_cluster_ids=None, visible_mask=None, color_timer=None):
         if color_input.shape[0] == 0:
             return torch.empty((0, 3 * self.n_offsets), device=color_input.device, dtype=color_input.dtype)
         if (
@@ -603,38 +603,89 @@ class GaussianModel:
             semantic_cluster_ids is None or
             semantic_cluster_ids.shape[0] != color_input.shape[0]
         ):
+            if color_timer is not None:
+                color_timer("expert_mlp_forward")
             base_color = self.mlp_color_fallback(color_input)
+            if color_timer is not None:
+                color_timer("color_local_context")
             return self.apply_local_context_color(base_color, visible_mask)
 
         blend = float(max(0.0, min(1.0, self.semantic_expert_blend)))
         if blend <= 0.0:
+            if color_timer is not None:
+                color_timer("expert_mlp_forward")
             base_color = self.mlp_color_fallback(color_input)
+            if color_timer is not None:
+                color_timer("color_local_context")
             return self.apply_local_context_color(base_color, visible_mask)
 
         semantic_cluster_ids = semantic_cluster_ids.to(device=color_input.device, dtype=torch.long).view(-1)
         valid_mask = (semantic_cluster_ids >= 0) & (semantic_cluster_ids < len(self.mlp_color_experts))
         if not valid_mask.any():
+            if color_timer is not None:
+                color_timer("expert_mlp_forward")
             base_color = self.mlp_color_fallback(color_input)
+            if color_timer is not None:
+                color_timer("color_local_context")
             return self.apply_local_context_color(base_color, visible_mask)
 
         if blend >= 1.0:
+            if color_timer is not None:
+                color_timer("expert_writeback")
             final_color = torch.empty((color_input.shape[0], 3 * self.n_offsets), device=color_input.device, dtype=color_input.dtype)
+            if color_timer is not None:
+                color_timer("expert_routing")
             fallback_mask = ~valid_mask
             if fallback_mask.any():
-                final_color[fallback_mask] = self.mlp_color_fallback(color_input[fallback_mask])
+                if color_timer is not None:
+                    color_timer("expert_input_gather")
+                fallback_input = color_input[fallback_mask]
+                if color_timer is not None:
+                    color_timer("expert_mlp_forward")
+                fallback_color = self.mlp_color_fallback(fallback_input)
+                if color_timer is not None:
+                    color_timer("expert_writeback")
+                final_color[fallback_mask] = fallback_color
+            if color_timer is not None:
+                color_timer("expert_routing")
             for expert_idx in torch.unique(semantic_cluster_ids[valid_mask]).tolist():
+                if color_timer is not None:
+                    color_timer("expert_input_gather")
                 expert_idx = int(expert_idx)
                 expert_mask = semantic_cluster_ids == expert_idx
-                final_color[expert_mask] = self.mlp_color_experts[expert_idx](color_input[expert_mask])
+                expert_input = color_input[expert_mask]
+                if color_timer is not None:
+                    color_timer("expert_mlp_forward")
+                expert_color = self.mlp_color_experts[expert_idx](expert_input)
+                if color_timer is not None:
+                    color_timer("expert_writeback")
+                final_color[expert_mask] = expert_color
+            if color_timer is not None:
+                color_timer("color_local_context")
             return self.apply_local_context_color(final_color, visible_mask)
 
+        if color_timer is not None:
+            color_timer("expert_mlp_forward")
         base_color = self.mlp_color_fallback(color_input)
+        if color_timer is not None:
+            color_timer("expert_writeback")
         final_color = base_color.clone()
+        if color_timer is not None:
+            color_timer("expert_routing")
         for expert_idx in torch.unique(semantic_cluster_ids[valid_mask]).tolist():
+            if color_timer is not None:
+                color_timer("expert_input_gather")
             expert_idx = int(expert_idx)
             expert_mask = semantic_cluster_ids == expert_idx
-            expert_color = self.mlp_color_experts[expert_idx](color_input[expert_mask])
+            expert_input = color_input[expert_mask]
+            if color_timer is not None:
+                color_timer("expert_mlp_forward")
+            expert_color = self.mlp_color_experts[expert_idx](expert_input)
+            if color_timer is not None:
+                color_timer("expert_writeback")
             final_color[expert_mask] = base_color[expert_mask] + blend * (expert_color - base_color[expert_mask])
+        if color_timer is not None:
+            color_timer("color_local_context")
         return self.apply_local_context_color(final_color, visible_mask)
 
     def reset_triangle_state(self, semantic_dim=None):

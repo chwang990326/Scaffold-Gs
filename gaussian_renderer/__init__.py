@@ -22,6 +22,15 @@ def _budget_keep(scores, budget):
     return keep
 
 
+def _predict_gaussian_colors(pc, inputs, cluster_ids, visible_mask, stage_timer):
+    if stage_timer is not None:
+        if getattr(stage_timer, "profile_color", False):
+            stage_timer("expert_routing")
+            return pc.predict_color(inputs, cluster_ids, visible_mask=visible_mask, color_timer=stage_timer)
+        stage_timer("color_prediction")
+    return pc.predict_color(inputs, cluster_ids, visible_mask=visible_mask)
+
+
 def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", stage_timer=None, deferred_color=None, budget_selection=None):
     ## view frustum filtering for acceleration    
     if visible_mask is None:
@@ -124,9 +133,7 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
                               visible=visible_mask, slots=mask)
         color = None
     else:
-        if stage_timer is not None:
-            stage_timer("color_prediction")
-        color = pc.predict_color(color_input, semantic_cluster_ids, visible_mask=visible_mask)
+        color = _predict_gaussian_colors(pc, color_input, semantic_cluster_ids, visible_mask, stage_timer)
         if stage_timer is not None:
             stage_timer("gaussian_decode")
         if budget_selection is not None:
@@ -240,9 +247,7 @@ def _retained_colors(pc, deferred_color, indices, stage_timer, budget_selection)
             selected_visible[visible.nonzero(as_tuple=True)[0].index_select(0, anchors)] = True
     if budget_selection is not None:
         budget_selection["color_anchors"] = len(anchors)
-    if stage_timer is not None:
-        stage_timer("color_prediction")
-    colors = pc.predict_color(inputs, cluster_ids, visible_mask=selected_visible)
+    colors = _predict_gaussian_colors(pc, inputs, cluster_ids, selected_visible, stage_timer)
     if stage_timer is not None:
         stage_timer("color_output_gather")
     return colors.reshape(-1, pc.n_offsets, 3)[color_rows, slots % pc.n_offsets].contiguous()

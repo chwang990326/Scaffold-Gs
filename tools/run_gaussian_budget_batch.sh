@@ -12,7 +12,8 @@ timing=0
 profile=0
 gather_ab=0
 late_color_ab=0
-if [[ ${1:-} == --timing || ${1:-} == --profile || ${1:-} == --gather-ab || ${1:-} == --late-color-ab ]]; then
+color_profile=0
+if [[ ${1:-} == --timing || ${1:-} == --profile || ${1:-} == --gather-ab || ${1:-} == --late-color-ab || ${1:-} == --color-profile ]]; then
   timing=1
   if [[ $1 != --timing ]]; then
     profile=1
@@ -20,8 +21,11 @@ if [[ ${1:-} == --timing || ${1:-} == --profile || ${1:-} == --gather-ab || ${1:
   if [[ $1 == --gather-ab ]]; then
     gather_ab=1
   fi
-  if [[ $1 == --late-color-ab ]]; then
+  if [[ $1 == --late-color-ab || $1 == --color-profile ]]; then
     late_color_ab=1
+  fi
+  if [[ $1 == --color-profile ]]; then
+    color_profile=1
   fi
   shift
 fi
@@ -80,6 +84,10 @@ fi
 if (( late_color_ab )); then
   stage=budget_95_late_color_ab
   extra+=(--compare-late-color)
+fi
+if (( color_profile )); then
+  stage=budget_95_color_profile
+  extra+=(--profile-color)
 fi
 
 for scene in "${scenes[@]}"; do
@@ -144,7 +152,7 @@ for scene in sys.argv[3:]:
         "worst_psnr_delta_vs_reference": round(worst_delta, 5),
         "worst_view": worst_view,
     }
-    if stage in ("budget_95_timing", "budget_95_profile", "budget_95_gather_ab", "budget_95_late_color_ab"):
+    if stage in ("budget_95_timing", "budget_95_profile", "budget_95_gather_ab", "budget_95_late_color_ab", "budget_95_color_profile"):
         timing = json.loads((folder / "timings.json").read_text(encoding="utf-8"))["timings"]
         row.update(
             reference_ms=round(timing["reference"]["median_ms_per_frame"], 4),
@@ -155,7 +163,7 @@ for scene in sys.argv[3:]:
         )
     else:
         row["pixel_contribution_psnr"] = round(result["budget_0.95_pixel_contribution"]["PSNR"], 5)
-    if stage in ("budget_95_profile", "budget_95_gather_ab", "budget_95_late_color_ab"):
+    if stage in ("budget_95_profile", "budget_95_gather_ab", "budget_95_late_color_ab", "budget_95_color_profile"):
         stages = json.loads((folder / "stage_timings.json").read_text(encoding="utf-8"))["stage_timings"]
         coarse_profile = stages[label]
         coarse_stages = coarse_profile["median_stage_ms_per_frame"]
@@ -193,7 +201,7 @@ for scene in sys.argv[3:]:
             shared_frame_ms=round(optimized_ms, 4),
             frame_saved_ms=round(coarse_ms - optimized_ms, 4),
         )
-    if stage == "budget_95_late_color_ab":
+    if stage in ("budget_95_late_color_ab", "budget_95_color_profile"):
         early, late = f"{label}_shared_indices", f"{label}_late_color"
         early_stages = stages[early]["median_stage_ms_per_frame"]
         late_stages = stages[late]["median_stage_ms_per_frame"]
@@ -215,6 +223,13 @@ for scene in sys.argv[3:]:
             late_color_frame_saved_ms=round(early_ms - late_ms, 4),
             late_color_psnr_delta=round(result[late]["PSNR"] - result[early]["PSNR"], 6),
         )
+    if stage == "budget_95_color_profile":
+        color = json.loads((folder / "color_timings.json").read_text(encoding="utf-8"))["color_timings"]
+        for prefix, mode in (("early", early), ("late", late)):
+            part = color[mode]["median_stage_ms_per_frame"]
+            for section in ("expert_routing", "expert_input_gather", "expert_mlp_forward",
+                            "expert_writeback", "color_local_context"):
+                row[f"{prefix}_{section}_ms"] = round(part.get(section, 0), 4)
     rows.append(row)
 
 path = root / f"{stage}_summary.csv"
