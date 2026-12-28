@@ -31,9 +31,13 @@ def budget_features(camera, xyz, opacity, scaling):
     return features
 
 
-def coarse_occlusion_scores(camera, xyz, opacity, scaling, tile_size=16, depth_bins=64):
+def coarse_occlusion_scores(camera, xyz, opacity, scaling, tile_size=16, depth_bins=64, stage_timer=None):
     """Estimate front-layer attenuation with one screen tile and depth bin per candidate."""
+    if stage_timer is not None:
+        stage_timer("projection")
     depth, screen, log_area, _ = _project_budget_geometry(camera, xyz, scaling)
+    if stage_timer is not None:
+        stage_timer("tile_statistics")
     alpha = opacity[:, 0]
     usable = (depth > 0.2) & (alpha >= 1.0 / 255)
     on_screen = (screen.abs() < 1).all(dim=1)

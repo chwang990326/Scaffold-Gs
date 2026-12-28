@@ -9,8 +9,12 @@ WEIGHTS=${WEIGHTS:-"$PWD/weights"}
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
 
 timing=0
-if [[ ${1:-} == --timing ]]; then
+profile=0
+if [[ ${1:-} == --timing || ${1:-} == --profile ]]; then
   timing=1
+  if [[ $1 == --profile ]]; then
+    profile=1
+  fi
   shift
 fi
 scenes=("$@")
@@ -54,6 +58,10 @@ if (( timing )); then
   rankings=(raw_opacity projected_opacity coarse_occlusion)
   extra=(--timing-repeats 3)
 fi
+if (( profile )); then
+  stage=budget_95_profile
+  extra+=(--profile-stages)
+fi
 
 for scene in "${scenes[@]}"; do
   printf '\n=== %s ===\n' "$scene"
@@ -63,7 +71,7 @@ for scene in "${scenes[@]}"; do
   if (( timing )); then
     for model in "$control" "$candidate"; do
       if [[ ! -s "$model/point_cloud/iteration_30000/point_cloud.ply" ]]; then
-        printf 'Missing checkpoint for %s. Run the batch without --timing first.\n' "$model" >&2
+        printf 'Missing checkpoint for %s. Run the training batch first.\n' "$model" >&2
         exit 1
       fi
     done
@@ -116,7 +124,7 @@ for scene in sys.argv[3:]:
         "worst_psnr_delta_vs_reference": round(worst_delta, 5),
         "worst_view": worst_view,
     }
-    if stage.endswith("_timing"):
+    if stage in ("budget_95_timing", "budget_95_profile"):
         timing = json.loads((folder / "timings.json").read_text(encoding="utf-8"))["timings"]
         row.update(
             reference_ms=round(timing["reference"]["median_ms_per_frame"], 4),
@@ -127,6 +135,23 @@ for scene in sys.argv[3:]:
         )
     else:
         row["pixel_contribution_psnr"] = round(result["budget_0.95_pixel_contribution"]["PSNR"], 5)
+    if stage == "budget_95_profile":
+        stages = json.loads((folder / "stage_timings.json").read_text(encoding="utf-8"))["stage_timings"]
+        coarse_profile = stages[label]
+        for key, mode, stage_name in (
+            ("coarse_prefilter_ms", label, "anchor_prefilter"),
+            ("coarse_decode_ms", label, "gaussian_decode"),
+            ("coarse_projection_ms", label, "projection"),
+            ("coarse_tile_ms", label, "tile_statistics"),
+            ("coarse_topk_ms", label, "topk_and_gather"),
+            ("coarse_raster_ms", label, "rasterization"),
+            ("uncapped_raster_ms", "model_no_budget", "rasterization"),
+            ("raw_topk_ms", "budget_0.95_raw_opacity", "topk_and_gather"),
+            ("raw_raster_ms", "budget_0.95_raw_opacity", "rasterization"),
+            ("reference_raster_ms", "reference", "rasterization"),
+        ):
+            row[key] = round(stages[mode]["median_stage_ms_per_frame"].get(stage_name, 0), 4)
+        row["coarse_topk_frames"] = coarse_profile["topk_frames_per_trial"][0]
     rows.append(row)
 
 path = root / f"{stage}_summary.csv"

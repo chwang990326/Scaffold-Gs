@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from collections import defaultdict
 from pathlib import Path
 from statistics import mean, median
 from time import perf_counter
@@ -42,10 +43,13 @@ def load_model(model_path, iteration):
     return model, scene, gaussians, pipeline, background
 
 
-def render_frame(view, gaussians, pipeline, background, budget=None, visible=None, ranking="gated_opacity", ranker=None):
+def render_frame(view, gaussians, pipeline, background, budget=None, visible=None, ranking="gated_opacity", ranker=None, stage_timer=None):
     if visible is None:
+        if stage_timer is not None:
+            stage_timer("anchor_prefilter")
         visible = prefilter_voxel(view, gaussians, pipeline, background)
-    return render(view, gaussians, pipeline, background, visible_mask=visible, gaussian_budget=budget, budget_ranking=ranking, budget_ranker=ranker)
+    return render(view, gaussians, pipeline, background, visible_mask=visible, gaussian_budget=budget,
+                  budget_ranking=ranking, budget_ranker=ranker, stage_timer=stage_timer)
 
 
 def calibration_counts(views, count, gaussians, pipeline, background):
@@ -80,31 +84,82 @@ def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn, rankings
     return records
 
 
-def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker, repeats):
+class CudaStageTimer:
+    def __init__(self):
+        self.events = []
+        self.labels = []
+
+    def reset(self):
+        self.labels.clear()
+
+    def __call__(self, label):
+        index = len(self.labels)
+        if index == len(self.events):
+            self.events.append(torch.cuda.Event(enable_timing=True))
+        self.events[index].record()
+        self.labels.append(label)
+
+    def milliseconds(self):
+        totals = defaultdict(float)
+        for i, label in enumerate(self.labels[:-1]):
+            totals[label] += self.events[i].elapsed_time(self.events[i + 1])
+        return totals
+
+
+def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker, repeats, profile_stages=False):
     # Include camera prefiltering, scoring, Top-K and rendering. Exclude image metrics and disk I/O.
     modes = [label for label in budgets if rankings.get(label) != "pixel_contribution"]
     timings = {label: [] for label in modes}
+    stage_trials = {label: [] for label in modes}
+    topk_counts = {label: [] for label in modes}
+    timer = CudaStageTimer() if profile_stages else None
     for trial in range(repeats + 1):
         trial_times = {label: [] for label in modes}
+        trial_stages = {label: defaultdict(float) for label in modes}
+        trial_topk = {label: 0 for label in modes}
         for view in views:
             for label in modes:
                 torch.cuda.synchronize()
+                if timer is not None:
+                    timer.reset()
                 start = perf_counter()
                 render_frame(view, gaussians, pipeline, background, budgets[label],
-                             ranking=rankings.get(label, "gated_opacity"), ranker=ranker)
+                             ranking=rankings.get(label, "gated_opacity"), ranker=ranker, stage_timer=timer)
+                if timer is not None:
+                    timer(None)
                 torch.cuda.synchronize()
                 trial_times[label].append(perf_counter() - start)
+                if timer is not None and trial > 0:
+                    stages = timer.milliseconds()
+                    for stage, elapsed in stages.items():
+                        trial_stages[label][stage] += elapsed
+                    trial_topk[label] += "topk_and_gather" in stages
         if trial > 0:
             for label in modes:
                 timings[label].append(mean(trial_times[label]))
+                if timer is not None:
+                    stage_trials[label].append({stage: total / len(views) for stage, total in trial_stages[label].items()})
+                    topk_counts[label].append(trial_topk[label])
         modes = modes[1:] + modes[:1]
+    if timer is None:
+        return {
+            label: {
+                "median_ms_per_frame": 1000 * median(times),
+                "median_fps": 1 / median(times),
+                "trial_ms_per_frame": [1000 * t for t in times],
+            }
+            for label, times in timings.items()
+        }
     return {
         label: {
-            "median_ms_per_frame": 1000 * median(times),
-            "median_fps": 1 / median(times),
-            "trial_ms_per_frame": [1000 * t for t in times],
+            "median_stage_ms_per_frame": {
+                stage: median(row.get(stage, 0) for row in trials)
+                for stage in sorted({stage for row in trials for stage in row})
+            },
+            "trial_stage_ms_per_frame": trials,
+            "topk_frames_per_trial": topk_counts[label],
         }
-        for label, times in timings.items()
+        for label, trials in stage_trials.items()
     }
 
 
@@ -123,6 +178,8 @@ def main():
     parser.add_argument("--ranker", type=Path, help="Checkpoint from tools.train_gaussian_ranker")
     parser.add_argument("--timing-repeats", type=int, default=0,
                         help="Time complete frames after one warm-up pass. Use an otherwise idle GPU.")
+    parser.add_argument("--profile-stages", action="store_true",
+                        help="Also split the rendering path into CUDA-event intervals in a separate pass.")
     args = parser.parse_args()
     if args.iteration < 1 or args.calibration_views < 1:
         parser.error("iteration and calibration-views must be positive")
@@ -130,6 +187,8 @@ def main():
         parser.error("ratios must be greater than zero and at most one")
     if args.timing_repeats < 0:
         parser.error("timing-repeats cannot be negative")
+    if args.profile_stages and args.timing_repeats < 1:
+        parser.error("profile-stages requires at least one timing repeat")
     if "learned_contribution" in args.rankings and args.ranker is None:
         parser.error("learned_contribution requires --ranker")
     if args.output_dir.resolve() in (args.model.resolve(), args.reference_model.resolve()):
@@ -151,9 +210,13 @@ def main():
     lpips_fn = lpips.LPIPS(net="vgg").cuda().eval()
     records = evaluate(test_views, gaussians, pipeline, background, {"reference": None}, lpips_fn)
     timings = {}
+    stage_timings = {}
     if args.timing_repeats:
         timings.update(benchmark(test_views, gaussians, pipeline, background, {"reference": None},
                                  {}, None, args.timing_repeats))
+    if args.profile_stages:
+        stage_timings.update(benchmark(test_views, gaussians, pipeline, background, {"reference": None},
+                                       {}, None, args.timing_repeats, profile_stages=True))
     del train_views, test_views, scene, gaussians, background
     torch.cuda.empty_cache()
 
@@ -180,6 +243,9 @@ def main():
     if args.timing_repeats:
         timings.update(benchmark(test_views, gaussians, pipeline, background, candidate_budgets,
                                  rankings, ranker, args.timing_repeats))
+    if args.profile_stages:
+        stage_timings.update(benchmark(test_views, gaussians, pipeline, background, candidate_budgets,
+                                       rankings, ranker, args.timing_repeats, profile_stages=True))
 
     reference_mean = mean(row["submitted"] for row in records["reference"])
     results = {}
@@ -211,6 +277,11 @@ def main():
         (args.output_dir / "timings.json").write_text(json.dumps(timing_file, indent=2) + "\n", encoding="utf-8")
         for label, result in timings.items():
             print(f"{label}: {result['median_ms_per_frame']:.3f} ms/frame, {result['median_fps']:.2f} FPS")
+    if stage_timings:
+        stage_file = {"test_views": len(test_views), "repeats": args.timing_repeats,
+                      "warmup_passes": 1, "method": "CUDA event intervals; skipped stages count as zero",
+                      "stage_timings": stage_timings}
+        (args.output_dir / "stage_timings.json").write_text(json.dumps(stage_file, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ def _budget_keep(scores, budget):
     return keep
 
 
-def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity"):
+def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", stage_timer=None):
     ## view frustum filtering for acceleration    
     if visible_mask is None:
         visible_mask = torch.ones(pc.get_anchor.shape[0], dtype=torch.bool, device = pc.get_anchor.device)
@@ -94,12 +94,16 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
         if gaussian_budget < 1:
             raise ValueError("gaussian_budget must be positive")
         if opacity.shape[0] > gaussian_budget:
+            if stage_timer is not None:
+                stage_timer("topk_and_gather")
             scores = neural_opacity[mask, 0] if budget_ranking == "raw_opacity" else opacity[:, 0]
             keep = _budget_keep(scores, gaussian_budget)
             selected = mask.nonzero(as_tuple=True)[0]
             mask = torch.zeros_like(mask)
             mask[selected[keep]] = True
             opacity = opacity[keep]
+            if stage_timer is not None:
+                stage_timer("gaussian_decode")
 
     # get offset's color
     semantic_cluster_ids = pc.get_visible_semantic_cluster_ids(visible_mask)
@@ -196,7 +200,7 @@ def budget_teacher_view(camera, pc, pipe, bg_color, minimum_candidates):
     return xyz, opacity, scaling, scores
 
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", budget_ranker=None):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", budget_ranker=None, stage_timer=None):
     """Render a view with an optional Gaussian submission budget."""
     is_training = pc.get_color_mlp.training
     geometry_rankings = ("pixel_contribution", "projected_opacity", "learned_contribution", "coarse_occlusion")
@@ -208,30 +212,42 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     if rank_after_geometry and budget_ranking == "learned_contribution" and budget_ranker is None:
         raise ValueError("Learned contribution ranking needs a fitted ranker")
     generation_budget = None if rank_after_geometry else gaussian_budget
+    if stage_timer is not None:
+        stage_timer("gaussian_decode")
     if is_training:
-        xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, density_probe=density_probe, gaussian_budget=generation_budget, budget_ranking=budget_ranking)
+        xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, density_probe=density_probe, gaussian_budget=generation_budget, budget_ranking=budget_ranking, stage_timer=stage_timer)
     else:
-        xyz, color, opacity, scaling, rot = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, gaussian_budget=generation_budget, budget_ranking=budget_ranking)
+        xyz, color, opacity, scaling, rot = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, gaussian_budget=generation_budget, budget_ranking=budget_ranking, stage_timer=stage_timer)
 
+    if stage_timer is not None:
+        stage_timer("rasterizer_setup")
     rasterizer = _make_rasterizer(viewpoint_camera, pipe, bg_color, scaling_modifier)
     if rank_after_geometry and xyz.shape[0] > gaussian_budget:
         if budget_ranking == "pixel_contribution":
             scores = _pixel_contribution(rasterizer, xyz, color, opacity, scaling, rot)
         elif budget_ranking == "coarse_occlusion":
-            scores = coarse_occlusion_scores(viewpoint_camera, xyz, opacity, scaling * scaling_modifier)
+            scores = coarse_occlusion_scores(viewpoint_camera, xyz, opacity, scaling * scaling_modifier, stage_timer=stage_timer)
         else:
+            if stage_timer is not None:
+                stage_timer("projection_and_scoring")
             features = budget_features(viewpoint_camera, xyz, opacity, scaling * scaling_modifier)
             scores = features[:, 0] + features[:, 1] if budget_ranking == "projected_opacity" else budget_ranker(features)
             scores = scores.masked_fill((features[:, 6] == 0) | (opacity[:, 0] < 1.0 / 255), -torch.inf)
+        if stage_timer is not None:
+            stage_timer("topk_and_gather")
         keep = _budget_keep(scores, gaussian_budget)
         xyz, color, opacity, scaling, rot = (tensor[keep] for tensor in (xyz, color, opacity, scaling, rot))
 
     # Keep the screen-space gradients used by the training density statistics.
+    if stage_timer is not None:
+        stage_timer("rasterizer_setup")
     screenspace_points = torch.zeros_like(xyz, dtype=pc.get_anchor.dtype, requires_grad=True) + 0
     if retain_grad and screenspace_points.requires_grad:
         screenspace_points.retain_grad()
     
     # Rasterize visible Gaussians to image, obtain their radii (on screen). 
+    if stage_timer is not None:
+        stage_timer("rasterization")
     rendered_image, radii = rasterizer(
         means3D = xyz,
         means2D = screenspace_points,
@@ -241,6 +257,9 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         scales = scaling,
         rotations = rot,
         cov3D_precomp = None)
+
+    if stage_timer is not None:
+        stage_timer("result_assembly")
     
     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
     if is_training:
