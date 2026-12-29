@@ -595,7 +595,7 @@ class GaussianModel:
         blend = float(max(0.0, min(1.0, self.local_context_blend)))
         return color + blend * (context_color - color)
 
-    def predict_color(self, color_input, semantic_cluster_ids=None, visible_mask=None, color_timer=None):
+    def predict_color(self, color_input, semantic_cluster_ids=None, visible_mask=None, color_timer=None, shared_expert_indices=False):
         if color_input.shape[0] == 0:
             return torch.empty((0, 3 * self.n_offsets), device=color_input.device, dtype=color_input.dtype)
         if (
@@ -639,13 +639,17 @@ class GaussianModel:
             if fallback_mask.any():
                 if color_timer is not None:
                     color_timer("expert_input_gather")
-                fallback_input = color_input[fallback_mask]
+                indices = fallback_mask.nonzero(as_tuple=True)[0] if shared_expert_indices else None
+                fallback_input = color_input.index_select(0, indices) if shared_expert_indices else color_input[fallback_mask]
                 if color_timer is not None:
                     color_timer("expert_mlp_forward")
                 fallback_color = self.mlp_color_fallback(fallback_input)
                 if color_timer is not None:
                     color_timer("expert_writeback")
-                final_color[fallback_mask] = fallback_color
+                if shared_expert_indices:
+                    final_color.index_copy_(0, indices, fallback_color)
+                else:
+                    final_color[fallback_mask] = fallback_color
             if color_timer is not None:
                 color_timer("expert_routing")
             for expert_idx in torch.unique(semantic_cluster_ids[valid_mask]).tolist():
@@ -653,13 +657,17 @@ class GaussianModel:
                     color_timer("expert_input_gather")
                 expert_idx = int(expert_idx)
                 expert_mask = semantic_cluster_ids == expert_idx
-                expert_input = color_input[expert_mask]
+                indices = expert_mask.nonzero(as_tuple=True)[0] if shared_expert_indices else None
+                expert_input = color_input.index_select(0, indices) if shared_expert_indices else color_input[expert_mask]
                 if color_timer is not None:
                     color_timer("expert_mlp_forward")
                 expert_color = self.mlp_color_experts[expert_idx](expert_input)
                 if color_timer is not None:
                     color_timer("expert_writeback")
-                final_color[expert_mask] = expert_color
+                if shared_expert_indices:
+                    final_color.index_copy_(0, indices, expert_color)
+                else:
+                    final_color[expert_mask] = expert_color
             if color_timer is not None:
                 color_timer("color_local_context")
             return self.apply_local_context_color(final_color, visible_mask)
@@ -677,13 +685,18 @@ class GaussianModel:
                 color_timer("expert_input_gather")
             expert_idx = int(expert_idx)
             expert_mask = semantic_cluster_ids == expert_idx
-            expert_input = color_input[expert_mask]
+            indices = expert_mask.nonzero(as_tuple=True)[0] if shared_expert_indices else None
+            expert_input = color_input.index_select(0, indices) if shared_expert_indices else color_input[expert_mask]
             if color_timer is not None:
                 color_timer("expert_mlp_forward")
             expert_color = self.mlp_color_experts[expert_idx](expert_input)
             if color_timer is not None:
                 color_timer("expert_writeback")
-            final_color[expert_mask] = base_color[expert_mask] + blend * (expert_color - base_color[expert_mask])
+            if shared_expert_indices:
+                group_base = base_color.index_select(0, indices)
+                final_color.index_copy_(0, indices, group_base + blend * (expert_color - group_base))
+            else:
+                final_color[expert_mask] = base_color[expert_mask] + blend * (expert_color - base_color[expert_mask])
         if color_timer is not None:
             color_timer("color_local_context")
         return self.apply_local_context_color(final_color, visible_mask)

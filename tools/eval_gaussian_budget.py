@@ -45,14 +45,15 @@ def load_model(model_path, iteration):
     return model, scene, gaussians, pipeline, background
 
 
-def render_frame(view, gaussians, pipeline, background, budget=None, visible=None, ranking="gated_opacity", ranker=None, stage_timer=None, gather="boolean_mask", selection=None, late_color=False):
+def render_frame(view, gaussians, pipeline, background, budget=None, visible=None, ranking="gated_opacity", ranker=None, stage_timer=None, gather="boolean_mask", selection=None, late_color=False, shared_expert_indices=False):
     if visible is None:
         if stage_timer is not None:
             stage_timer("anchor_prefilter")
         visible = prefilter_voxel(view, gaussians, pipeline, background)
     return render(view, gaussians, pipeline, background, visible_mask=visible, gaussian_budget=budget,
                   budget_ranking=ranking, budget_ranker=ranker, stage_timer=stage_timer,
-                  budget_gather=gather, budget_selection=selection, late_color=late_color)
+                  budget_gather=gather, budget_selection=selection, late_color=late_color,
+                  shared_expert_indices=shared_expert_indices)
 
 
 def calibration_counts(views, count, gaussians, pipeline, background):
@@ -65,14 +66,16 @@ def calibration_counts(views, count, gaussians, pipeline, background):
     return frames
 
 
-def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn, rankings=None, ranker=None, gather_pairs=None, late_color_pairs=None):
+def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn, rankings=None, ranker=None, gather_pairs=None, late_color_pairs=None, expert_index_pairs=None):
     rankings = rankings or {}
     gather_pairs = gather_pairs or {}
     late_color_pairs = late_color_pairs or {}
-    pairs = {**gather_pairs, **late_color_pairs}
+    expert_index_pairs = expert_index_pairs or {}
+    color_pairs = {**late_color_pairs, **expert_index_pairs}
+    pairs = {**gather_pairs, **color_pairs}
     validation_baselines = set(pairs.values())
     late_color_baselines = set(late_color_pairs.values())
-    shared_gather = set(gather_pairs) | set(late_color_pairs) | late_color_baselines
+    shared_gather = set(gather_pairs) | set(color_pairs) | set(color_pairs.values())
     records = {label: [] for label in budgets}
     for view in views:
         baseline_renders = {}
@@ -84,7 +87,8 @@ def evaluate(views, gaussians, pipeline, background, budgets, lpips_fn, rankings
             pkg = render_frame(view, gaussians, pipeline, background, budget, visible,
                                rankings.get(label, "gated_opacity"), ranker,
                                gather="shared_indices" if label in shared_gather else "boolean_mask",
-                               selection=selection, late_color=late_color)
+                               selection=selection, late_color=late_color,
+                               shared_expert_indices=label in expert_index_pairs)
             radii = pkg["radii"]
             if label in validation_baselines:
                 baseline_renders[label] = (selection.get("indices"), radii, pkg["render"])
@@ -144,12 +148,14 @@ class CudaStageTimer:
         return totals
 
 
-def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker, repeats, profile_stages=False, gather_pairs=None, late_color_pairs=None, profile_color=False):
+def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker, repeats, profile_stages=False, gather_pairs=None, late_color_pairs=None, profile_color=False, expert_index_pairs=None):
     # Include camera prefiltering, scoring, Top-K and rendering. Exclude image metrics and disk I/O.
     modes = [label for label in budgets if rankings.get(label) != "pixel_contribution"]
     gather_pairs = gather_pairs or {}
     late_color_pairs = late_color_pairs or {}
-    shared_gather = set(gather_pairs) | set(late_color_pairs) | set(late_color_pairs.values())
+    expert_index_pairs = expert_index_pairs or {}
+    color_pairs = {**late_color_pairs, **expert_index_pairs}
+    shared_gather = set(gather_pairs) | set(color_pairs) | set(color_pairs.values())
     timings = {label: [] for label in modes}
     stage_trials = {label: [] for label in modes}
     topk_counts = {label: [] for label in modes}
@@ -167,7 +173,8 @@ def benchmark(views, gaussians, pipeline, background, budgets, rankings, ranker,
                 render_frame(view, gaussians, pipeline, background, budgets[label],
                              ranking=rankings.get(label, "gated_opacity"), ranker=ranker, stage_timer=timer,
                              gather="shared_indices" if label in shared_gather else "boolean_mask",
-                             late_color=label in late_color_pairs)
+                             late_color=label in late_color_pairs,
+                             shared_expert_indices=label in expert_index_pairs)
                 if timer is not None:
                     timer(None)
                 torch.cuda.synchronize()
@@ -228,6 +235,8 @@ def main():
                         help="Compare the coarse-occlusion gather paths and require exact outputs per view.")
     parser.add_argument("--compare-late-color", action="store_true",
                         help="Compare color prediction before and after the same indexed coarse-occlusion budget.")
+    parser.add_argument("--compare-expert-indices", action="store_true",
+                        help="Compare boolean expert indexing with reused integer row indices.")
     parser.add_argument("--profile-color", action="store_true",
                         help="Measure expert routing, per-expert input gathering, MLP and writeback separately.")
     args = parser.parse_args()
@@ -243,8 +252,12 @@ def main():
         parser.error("compare-gather requires coarse_occlusion in --rankings")
     if args.compare_late_color and "coarse_occlusion" not in args.rankings:
         parser.error("compare-late-color requires coarse_occlusion in --rankings")
-    if args.profile_color and (not args.compare_late_color or args.timing_repeats < 1):
-        parser.error("profile-color needs compare-late-color and at least one timing repeat")
+    if args.compare_expert_indices and "coarse_occlusion" not in args.rankings:
+        parser.error("compare-expert-indices requires coarse_occlusion in --rankings")
+    if args.profile_color and (
+        not (args.compare_late_color or args.compare_expert_indices) or args.timing_repeats < 1
+    ):
+        parser.error("profile-color needs a color A/B comparison and at least one timing repeat")
     if "learned_contribution" in args.rankings and args.ranker is None:
         parser.error("learned_contribution requires --ranker")
     if args.output_dir.resolve() in (args.model.resolve(), args.reference_model.resolve()):
@@ -287,12 +300,13 @@ def main():
     candidate_budgets = {"model_no_budget": None}
     gather_pairs = {}
     late_color_pairs = {}
+    expert_index_pairs = {}
     for label, budget in budgets.items():
         for ranking in args.rankings:
             name = label if args.rankings == ["gated_opacity"] else f"{label}_{ranking}"
             candidate_budgets[name] = budget
             rankings[name] = ranking
-            if (args.compare_gather or args.compare_late_color) and ranking == "coarse_occlusion":
+            if (args.compare_gather or args.compare_late_color or args.compare_expert_indices) and ranking == "coarse_occlusion":
                 optimized = f"{name}_shared_indices"
                 candidate_budgets[optimized] = budget
                 rankings[optimized] = ranking
@@ -303,32 +317,41 @@ def main():
                     candidate_budgets[late_name] = budget
                     rankings[late_name] = ranking
                     late_color_pairs[late_name] = optimized
+                if args.compare_expert_indices:
+                    expert_name = f"{name}_shared_expert_indices"
+                    candidate_budgets[expert_name] = budget
+                    rankings[expert_name] = ranking
+                    expert_index_pairs[expert_name] = optimized
     ranker = None
     if args.ranker is not None:
         checkpoint = torch.load(args.ranker, map_location="cuda", weights_only=True)
         ranker = GaussianBudgetRanker().cuda().eval()
         ranker.load_state_dict(checkpoint["state_dict"])
     records.update(evaluate(test_views, gaussians, pipeline, background, candidate_budgets,
-                            lpips_fn, rankings, ranker, gather_pairs, late_color_pairs))
+                            lpips_fn, rankings, ranker, gather_pairs, late_color_pairs, expert_index_pairs))
     if gather_pairs:
         print(f"Gather comparison verified ordered indices, radii and RGB in {len(test_views)} test views.")
     if late_color_pairs:
         print(f"Late-color comparison verified ordered indices, radii and RGB tolerance in {len(test_views)} test views.")
+    if expert_index_pairs:
+        print(f"Expert indexing comparison verified ordered indices, radii and exact RGB in {len(test_views)} test views.")
     if args.timing_repeats:
         timings.update(benchmark(test_views, gaussians, pipeline, background, candidate_budgets,
                                  rankings, ranker, args.timing_repeats, gather_pairs=gather_pairs,
-                                 late_color_pairs=late_color_pairs))
+                                 late_color_pairs=late_color_pairs, expert_index_pairs=expert_index_pairs))
     if args.profile_stages:
         stage_timings.update(benchmark(test_views, gaussians, pipeline, background, candidate_budgets,
                                        rankings, ranker, args.timing_repeats, profile_stages=True,
-                                       gather_pairs=gather_pairs, late_color_pairs=late_color_pairs))
+                                       gather_pairs=gather_pairs, late_color_pairs=late_color_pairs,
+                                       expert_index_pairs=expert_index_pairs))
     color_timings = {}
     if args.profile_color:
-        color_labels = set(late_color_pairs) | set(late_color_pairs.values())
+        color_pairs = {**late_color_pairs, **expert_index_pairs}
+        color_labels = set(color_pairs) | set(color_pairs.values())
         color_budgets = {label: budget for label, budget in candidate_budgets.items() if label in color_labels}
         color_timings = benchmark(test_views, gaussians, pipeline, background, color_budgets,
                                   rankings, ranker, args.timing_repeats, late_color_pairs=late_color_pairs,
-                                  profile_color=True)
+                                  profile_color=True, expert_index_pairs=expert_index_pairs)
 
     reference_mean = mean(row["submitted"] for row in records["reference"])
     results = {}
@@ -356,6 +379,7 @@ def main():
         "ranker": str(args.ranker.resolve()) if args.ranker is not None else None,
         "gather_ab_verified_views": {label: len(records[label]) for label in gather_pairs},
         "late_color_ab_verified_views": {label: len(records[label]) for label in late_color_pairs},
+        "expert_index_ab_verified_views": {label: len(records[label]) for label in expert_index_pairs},
         "results": results,
     }
     for name, data in (("summary.json", summary), ("per_view.json", records)):

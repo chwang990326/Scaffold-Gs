@@ -22,16 +22,17 @@ def _budget_keep(scores, budget):
     return keep
 
 
-def _predict_gaussian_colors(pc, inputs, cluster_ids, visible_mask, stage_timer):
+def _predict_gaussian_colors(pc, inputs, cluster_ids, visible_mask, stage_timer, shared_expert_indices=False):
+    options = {"shared_expert_indices": True} if shared_expert_indices else {}
     if stage_timer is not None:
         if getattr(stage_timer, "profile_color", False):
             stage_timer("expert_routing")
-            return pc.predict_color(inputs, cluster_ids, visible_mask=visible_mask, color_timer=stage_timer)
+            return pc.predict_color(inputs, cluster_ids, visible_mask=visible_mask, color_timer=stage_timer, **options)
         stage_timer("color_prediction")
-    return pc.predict_color(inputs, cluster_ids, visible_mask=visible_mask)
+    return pc.predict_color(inputs, cluster_ids, visible_mask=visible_mask, **options)
 
 
-def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", stage_timer=None, deferred_color=None, budget_selection=None):
+def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask=None, is_training=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", stage_timer=None, deferred_color=None, budget_selection=None, shared_expert_indices=False):
     ## view frustum filtering for acceleration    
     if visible_mask is None:
         visible_mask = torch.ones(pc.get_anchor.shape[0], dtype=torch.bool, device = pc.get_anchor.device)
@@ -133,7 +134,8 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
                               visible=visible_mask, slots=mask)
         color = None
     else:
-        color = _predict_gaussian_colors(pc, color_input, semantic_cluster_ids, visible_mask, stage_timer)
+        color = _predict_gaussian_colors(pc, color_input, semantic_cluster_ids, visible_mask,
+                                         stage_timer, shared_expert_indices)
         if stage_timer is not None:
             stage_timer("gaussian_decode")
         if budget_selection is not None:
@@ -223,7 +225,7 @@ def budget_teacher_view(camera, pc, pipe, bg_color, minimum_candidates):
     return xyz, opacity, scaling, scores
 
 
-def _retained_colors(pc, deferred_color, indices, stage_timer, budget_selection):
+def _retained_colors(pc, deferred_color, indices, stage_timer, budget_selection, shared_expert_indices=False):
     if stage_timer is not None:
         stage_timer("color_input_gather")
     slots = deferred_color["slots"].nonzero(as_tuple=True)[0]
@@ -247,13 +249,13 @@ def _retained_colors(pc, deferred_color, indices, stage_timer, budget_selection)
             selected_visible[visible.nonzero(as_tuple=True)[0].index_select(0, anchors)] = True
     if budget_selection is not None:
         budget_selection["color_anchors"] = len(anchors)
-    colors = _predict_gaussian_colors(pc, inputs, cluster_ids, selected_visible, stage_timer)
+    colors = _predict_gaussian_colors(pc, inputs, cluster_ids, selected_visible, stage_timer, shared_expert_indices)
     if stage_timer is not None:
         stage_timer("color_output_gather")
     return colors.reshape(-1, pc.n_offsets, 3)[color_rows, slots % pc.n_offsets].contiguous()
 
 
-def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", budget_ranker=None, stage_timer=None, budget_gather="boolean_mask", budget_selection=None, late_color=False):
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, density_probe=None, gaussian_budget=None, budget_ranking="gated_opacity", budget_ranker=None, stage_timer=None, budget_gather="boolean_mask", budget_selection=None, late_color=False, shared_expert_indices=False):
     """Render a view with an optional Gaussian submission budget."""
     is_training = pc.get_color_mlp.training
     geometry_rankings = ("pixel_contribution", "projected_opacity", "learned_contribution", "coarse_occlusion")
@@ -275,9 +277,9 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     if stage_timer is not None:
         stage_timer("gaussian_decode")
     if is_training:
-        xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, density_probe=density_probe, gaussian_budget=generation_budget, budget_ranking=budget_ranking, stage_timer=stage_timer)
+        xyz, color, opacity, scaling, rot, neural_opacity, mask = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, density_probe=density_probe, gaussian_budget=generation_budget, budget_ranking=budget_ranking, stage_timer=stage_timer, shared_expert_indices=shared_expert_indices)
     else:
-        xyz, color, opacity, scaling, rot = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, gaussian_budget=generation_budget, budget_ranking=budget_ranking, stage_timer=stage_timer, deferred_color=deferred_color, budget_selection=budget_selection)
+        xyz, color, opacity, scaling, rot = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training, gaussian_budget=generation_budget, budget_ranking=budget_ranking, stage_timer=stage_timer, deferred_color=deferred_color, budget_selection=budget_selection, shared_expert_indices=shared_expert_indices)
 
     if stage_timer is not None:
         stage_timer("rasterizer_setup")
@@ -314,7 +316,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             budget_selection["indices"] = indices
 
     if deferred_color is not None:
-        color = _retained_colors(pc, deferred_color, indices, stage_timer, budget_selection)
+        color = _retained_colors(pc, deferred_color, indices, stage_timer, budget_selection, shared_expert_indices)
 
     # Keep the screen-space gradients used by the training density statistics.
     if stage_timer is not None:

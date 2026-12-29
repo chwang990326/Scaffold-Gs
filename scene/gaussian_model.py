@@ -207,7 +207,7 @@ class GaussianModel:
     def get_visible_semantic_cluster_ids(self, visible_mask=None):
         return None
 
-    def predict_color(self, color_input, semantic_cluster_ids=None, visible_mask=None, color_timer=None):
+    def predict_color(self, color_input, semantic_cluster_ids=None, visible_mask=None, color_timer=None, shared_expert_indices=False):
         if color_input.shape[0] == 0:
             return torch.empty((0, 3 * self.n_offsets), device=color_input.device, dtype=color_input.dtype)
         if color_timer is not None:
